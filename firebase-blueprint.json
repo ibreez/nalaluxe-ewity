@@ -1,0 +1,475 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "User profile, wishlist, shipping address, and notification preferences",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "name": { "type": "string" },
+        "email": { "type": "string", "format": "email" },
+        "role": { "type": "string", "enum": ["customer", "admin"] },
+        "profileImage": { "type": "string" },
+        "address": { "type": "object" },
+        "wishlist": { "type": "array" },
+        "settings": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "role"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Storefront product catalog mapped with optional Ewity POS identifiers",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "slug": { "type": "string" },
+        "description": { "type": "string" },
+        "price": { "type": "number" },
+        "salePrice": { "type": "number" },
+        "category": { "type": "string" },
+        "images": { "type": "array" },
+        "stock": { "type": "number" },
+        "isTrending": { "type": "boolean" },
+        "attributes": { "type": "array" },
+        "variants": { "type": "array" },
+        "relatedProductIds": { "type": "array" },
+        "atelierArchive": { "type": "object" },
+        "provenance": { "type": "object" },
+        "sku": { "type": "string" },
+        "barcode": { "type": "string" },
+        "brand": { "type": "string" },
+        "unit": { "type": "string" },
+        "taxInfo": { "type": "array" },
+        "isActive": { "type": "boolean" },
+        "isAvailable": { "type": "boolean" },
+        "outOfStock": { "type": "boolean" },
+        "ewityProductId": { "type": "string" },
+        "ewityLocationId": { "type": "string" },
+        "syncSource": { "type": "string", "enum": ["ewity", "manual"] },
+        "lastSyncedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "price", "category"]
+    },
+    "Order": {
+      "title": "Order",
+      "description": "Customer order created authoritatively server-side with fulfillment, payment, and Ewity sync metadata",
+      "type": "object",
+      "properties": {
+        "orderNumber": { "type": "string" },
+        "userId": { "type": "string" },
+        "userEmail": { "type": "string" },
+        "items": { "type": "array" },
+        "total": { "type": "number" },
+        "subtotal": { "type": "number" },
+        "discountAmount": { "type": "number" },
+        "discountCode": { "type": "string" },
+        "currency": { "type": "string" },
+        "fulfilmentType": { "type": "string", "enum": ["delivery", "pickup"] },
+        "status": { "type": "string", "enum": ["Processing", "Shipped", "Delivered", "Cancelled"] },
+        "paymentMethod": { "type": "string", "enum": ["cod", "bank_transfer", "bml"] },
+        "paymentStatus": {
+          "type": "string",
+          "enum": ["pending", "initiated", "successful", "paid", "failed", "cancelled", "refunded", "partially_refunded", "awaiting_ewity_settlement"]
+        },
+        "paymentId": { "type": "string" },
+        "paymentReference": { "type": "string" },
+        "ewitySettlementStatus": {
+          "type": "string",
+          "enum": ["not_applicable", "pending", "awaiting_ewity_settlement", "recording", "settled", "failed", "needs_manual_review"]
+        },
+        "refundStatus": {
+          "type": "string",
+          "enum": ["none", "review_required", "pending", "partially_refunded", "refunded", "failed"]
+        },
+        "receiptUrl": { "type": "string" },
+        "shippingAddress": { "type": "object" },
+        "customerNotes": { "type": "string" },
+        "idempotencyKey": { "type": "string" },
+        "ewityOrderId": { "type": "string" },
+        "ewityOrderNumber": { "type": "string" },
+        "ewityLocationId": { "type": "string" },
+        "ewityStatus": { "type": "string" },
+        "ewityBillId": { "type": "string" },
+        "ewityTaxTotal": { "type": "number" },
+        "ewitySyncStatus": { "type": "string", "enum": ["not_configured", "pending", "synced", "pending_retry", "failed"] },
+        "ewitySyncAttempts": { "type": "number" },
+        "ewitySyncError": { "type": "string" },
+        "ewityLastSyncedAt": { "type": "string", "format": "date-time" },
+        "statusHistory": { "type": "array" },
+        "ewityNotifications": { "type": "array" },
+        "telegramChatId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "items", "total", "status", "paymentMethod"]
+    },
+    "Category": {
+      "title": "Category",
+      "description": "Product categories mapped with optional Ewity POS category ID",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "slug": { "type": "string" },
+        "parentId": { "type": "string" },
+        "image": { "type": "string" },
+        "description": { "type": "string" },
+        "ewityCategoryId": { "type": "string" },
+        "ewityLocationId": { "type": "string" },
+        "syncSource": { "type": "string", "enum": ["ewity", "manual"] },
+        "lastSyncedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "slug"]
+    },
+    "EmailSettings": {
+      "title": "Email Settings",
+      "description": "Server-managed SMTP and notification configuration",
+      "type": "object",
+      "properties": {
+        "smtpHost": { "type": "string" },
+        "smtpPort": { "type": "string" },
+        "smtpUser": { "type": "string" },
+        "smtpPass": { "type": "string" },
+        "fromName": { "type": "string" },
+        "fromEmail": { "type": "string" },
+        "orderConfirmationEnabled": { "type": "boolean" },
+        "shippingUpdateEnabled": { "type": "boolean" }
+      }
+    },
+    "EwitySettings": {
+      "title": "Ewity Settings",
+      "description": "Non-secret Ewity POS location configuration and sync status snapshot",
+      "type": "object",
+      "properties": {
+        "selectedLocationId": { "type": "string" },
+        "selectedLocationName": { "type": "string" },
+        "isRunning": { "type": "boolean" },
+        "lastSyncStatus": { "type": "string" },
+        "lastSuccessAt": { "type": "string", "format": "date-time" },
+        "lastError": { "type": "string" },
+        "lastCounts": { "type": "object" },
+        "nextScheduledSyncAt": { "type": "string" }
+      }
+    },
+    "EwitySyncLog": {
+      "title": "Ewity Sync Log",
+      "description": "Execution history of Ewity catalogue synchronizations",
+      "type": "object",
+      "properties": {
+        "type": { "type": "string", "enum": ["full", "incremental", "webhook", "manual"] },
+        "triggeredBy": { "type": "string" },
+        "locationId": { "type": "string" },
+        "status": { "type": "string", "enum": ["completed", "partial", "failed"] },
+        "counts": { "type": "object" },
+        "errors": { "type": "array" },
+        "startedAt": { "type": "string" },
+        "completedAt": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["type", "locationId", "status"]
+    },
+    "WebhookEvent": {
+      "title": "Webhook Event",
+      "description": "Deduplicated record of verified inbound webhooks from Ewity and payment gateways",
+      "type": "object",
+      "properties": {
+        "provider": { "type": "string", "enum": ["ewity", "bml"] },
+        "eventType": { "type": "string" },
+        "signatureVerified": { "type": "boolean" },
+        "processingStatus": { "type": "string", "enum": ["received", "processed", "failed"] },
+        "attempts": { "type": "number" },
+        "lastError": { "type": "string" },
+        "receivedAt": { "type": "string", "format": "date-time" },
+        "processedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["provider", "eventType", "signatureVerified", "processingStatus"]
+    },
+    "AuditLog": {
+      "title": "Audit Log",
+      "description": "Immutable admin and integration audit trail",
+      "type": "object",
+      "properties": {
+        "actorUid": { "type": "string" },
+        "actorEmail": { "type": "string" },
+        "action": { "type": "string" },
+        "target": { "type": "string" },
+        "metadata": { "type": "object" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["actorUid", "action", "target"]
+    },
+    "IntegrationLock": {
+      "title": "Integration Lock",
+      "description": "Distributed lock document preventing overlapping background jobs",
+      "type": "object",
+      "properties": {
+        "running": { "type": "boolean" },
+        "ownerId": { "type": "string" },
+        "startedAtMs": { "type": "number" },
+        "expiresAtMs": { "type": "number" }
+      }
+    },
+    "Payment": {
+      "title": "Payment",
+      "description": "Server-managed payment transaction record with verification, Ewity settlement, refund, and audit history",
+      "type": "object",
+      "properties": {
+        "orderId": { "type": "string" },
+        "orderNumber": { "type": "string" },
+        "userId": { "type": "string" },
+        "userEmail": { "type": "string" },
+        "provider": { "type": "string", "enum": ["cod", "bml", "bank_transfer"] },
+        "providerReference": { "type": "string" },
+        "amount": { "type": "number" },
+        "currency": { "type": "string" },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "initiated", "successful", "paid", "failed", "cancelled", "refunded", "partially_refunded", "awaiting_ewity_settlement"]
+        },
+        "bmlVerificationStatus": {
+          "type": "string",
+          "enum": ["not_applicable", "unverified", "pending_verification", "verified", "failed"]
+        },
+        "ewitySettlementStatus": {
+          "type": "string",
+          "enum": ["not_applicable", "pending", "awaiting_ewity_settlement", "recording", "settled", "failed", "needs_manual_review"]
+        },
+        "ewityRecorded": { "type": "boolean" },
+        "ewityBillId": { "type": "string" },
+        "ewityPaymentRef": { "type": "string" },
+        "ewitySettlementAttempts": { "type": "number" },
+        "ewitySettlementError": { "type": "string" },
+        "refundStatus": {
+          "type": "string",
+          "enum": ["none", "review_required", "pending", "partially_refunded", "refunded", "failed"]
+        },
+        "refundedAmount": { "type": "number" },
+        "refunds": { "type": "array" },
+        "collectedBy": { "type": "string" },
+        "collectedAt": { "type": "string" },
+        "collectionNote": { "type": "string" },
+        "environment": { "type": "string" },
+        "idempotencyKey": { "type": "string" },
+        "auditHistory": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["orderId", "provider", "amount", "currency", "status"]
+    },
+    "PaymentConfig": {
+      "title": "Payment Config",
+      "description": "Non-secret payment provider enable/disable flags managed by admins (credentials live in server env vars only)",
+      "type": "object",
+      "properties": {
+        "providerId": { "type": "string", "enum": ["cod", "bml", "bank_transfer"] },
+        "enabled": { "type": "boolean" },
+        "environment": { "type": "string", "enum": ["sandbox", "production"] },
+        "updatedBy": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["providerId", "enabled"]
+    },
+    "UniqueConstraint": {
+      "title": "Unique Constraint Registry",
+      "description": "Deterministic Admin-SDK-only registry enforcing uniqueness for external IDs, idempotency keys, and payment references inside Firestore transactions",
+      "type": "object",
+      "properties": {
+        "scope": {
+          "type": "string",
+          "enum": ["order_idempotency", "ewity_product", "ewity_category", "ewity_order", "payment_ref"]
+        },
+        "value": { "type": "string" },
+        "targetCollection": { "type": "string" },
+        "targetId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["scope", "value", "targetCollection", "targetId"]
+    },
+    "SchemaMigration": {
+      "title": "Schema Migration",
+      "description": "Versioned, idempotent, backward-compatible Firestore data migration ledger",
+      "type": "object",
+      "properties": {
+        "version": { "type": "string" },
+        "name": { "type": "string" },
+        "description": { "type": "string" },
+        "status": { "type": "string", "enum": ["applied", "failed"] },
+        "appliedBy": { "type": "string" },
+        "stats": { "type": "object" },
+        "appliedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["version", "name", "status"]
+    },
+    "PaymentReconciliation": {
+      "title": "Payment Reconciliation",
+      "description": "Immutable reconciliation record linking payment collection, Ewity bill settlement, refund review, and discrepancy checks",
+      "type": "object",
+      "properties": {
+        "orderId": { "type": "string" },
+        "orderNumber": { "type": "string" },
+        "paymentId": { "type": "string" },
+        "provider": { "type": "string", "enum": ["cod", "bml", "bank_transfer"] },
+        "type": {
+          "type": "string",
+          "enum": ["cod_collection", "ewity_settlement", "refund_review", "discrepancy_check", "bml_verification"]
+        },
+        "expectedAmount": { "type": "number" },
+        "actualAmount": { "type": "number" },
+        "currency": { "type": "string" },
+        "status": { "type": "string", "enum": ["matched", "pending", "mismatch", "failed", "review_required"] },
+        "ewityOrderId": { "type": "string" },
+        "ewityBillId": { "type": "string" },
+        "reference": { "type": "string" },
+        "actorUid": { "type": "string" },
+        "actorEmail": { "type": "string" },
+        "note": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["orderId", "paymentId", "type", "expectedAmount", "currency", "status"]
+    },
+    "HomepageHero": {
+      "title": "Homepage Hero",
+      "description": "Dynamic hero banner slides",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string" },
+        "subtitle": { "type": "string" },
+        "imageUrl": { "type": "string" },
+        "link": { "type": "string" },
+        "order": { "type": "number" },
+        "isVisible": { "type": "boolean" }
+      },
+      "required": ["title", "imageUrl", "order"]
+    },
+    "HomepageCarousel": {
+      "title": "Homepage Carousel",
+      "description": "Featured products in carousel",
+      "type": "object",
+      "properties": {
+        "productId": { "type": "string" },
+        "order": { "type": "number" },
+        "isVisible": { "type": "boolean" }
+      },
+      "required": ["productId", "order"]
+    },
+    "HomepageBento": {
+      "title": "Homepage Bento",
+      "description": "Asymmetric bento grid items",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string" },
+        "subtitle": { "type": "string" },
+        "imageUrl": { "type": "string" },
+        "link": { "type": "string" },
+        "gridSpan": { "type": "string", "enum": ["small", "medium", "large"] },
+        "order": { "type": "number" },
+        "isVisible": { "type": "boolean" }
+      },
+      "required": ["title", "imageUrl", "gridSpan", "order"]
+    },
+    "HomepageOnSale": {
+      "title": "Homepage On Sale",
+      "description": "Curated sale products in value band",
+      "type": "object",
+      "properties": {
+        "productId": { "type": "string" },
+        "order": { "type": "number" },
+        "isVisible": { "type": "boolean" }
+      },
+      "required": ["productId", "order"]
+    },
+    "HomepageSocialFeed": {
+      "title": "Homepage Social Feed",
+      "description": "Shoppable social media feed items",
+      "type": "object",
+      "properties": {
+        "imageUrl": { "type": "string" },
+        "username": { "type": "string" },
+        "productId": { "type": "string" },
+        "order": { "type": "number" },
+        "isVisible": { "type": "boolean" }
+      },
+      "required": ["imageUrl", "username", "order"]
+    },
+    "Review": {
+      "title": "Review",
+      "description": "Product review and rating",
+      "type": "object",
+      "properties": {
+        "productId": { "type": "string" },
+        "userId": { "type": "string" },
+        "userName": { "type": "string" },
+        "rating": { "type": "number" },
+        "comment": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["productId", "userId", "rating", "comment", "createdAt"]
+    },
+    "DiscountCode": {
+      "title": "Discount Code",
+      "description": "Promotional discount codes",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string" },
+        "type": { "type": "string", "enum": ["percentage", "fixed"] },
+        "value": { "type": "number" },
+        "startDate": { "type": "string", "format": "date-time" },
+        "endDate": { "type": "string", "format": "date-time" },
+        "isActive": { "type": "boolean" },
+        "usageLimit": { "type": "number" },
+        "usageCount": { "type": "number" },
+        "minOrderAmount": { "type": "number" }
+      },
+      "required": ["code", "type", "value", "startDate", "endDate", "isActive"]
+    },
+    "Banner": {
+      "title": "Banner",
+      "description": "Promotional banners for the storefront",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string" },
+        "discountCodeId": { "type": "string" },
+        "minCartValue": { "type": "number" },
+        "imageUrl": { "type": "string" },
+        "bgColor": { "type": "string" },
+        "textColor": { "type": "string" },
+        "placement": { "type": "string", "enum": ["global_header", "cart_page", "category_page"] },
+        "isActive": { "type": "boolean" },
+        "startDate": { "type": "string", "format": "date-time" },
+        "endDate": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "placement", "isActive", "startDate", "endDate"]
+    }
+  },
+  "firestore": {
+    "users/{userId}": { "schema": "User", "description": "User profiles" },
+    "products/{productId}": { "schema": "Product", "description": "Product catalog" },
+    "orders/{orderId}": { "schema": "Order", "description": "Customer orders" },
+    "categories/{categoryId}": { "schema": "Category", "description": "Product categories" },
+    "settings/email": { "schema": "EmailSettings", "description": "SMTP and email notification settings" },
+    "settings/ewity_config": { "schema": "EwitySettings", "description": "Non-secret Ewity location config" },
+    "settings/ewity_status": { "schema": "EwitySettings", "description": "Ewity sync status snapshot" },
+    "ewity_sync_logs/{logId}": { "schema": "EwitySyncLog", "description": "Ewity sync run history" },
+    "webhook_events/{eventId}": { "schema": "WebhookEvent", "description": "Deduplicated webhook event records" },
+    "audit_logs/{logId}": { "schema": "AuditLog", "description": "Admin and integration audit logs" },
+    "integration_locks/{lockId}": { "schema": "IntegrationLock", "description": "Background job locks" },
+    "payments/{paymentId}": { "schema": "Payment", "description": "Server-managed payment transactions" },
+    "payment_configs/{providerId}": { "schema": "PaymentConfig", "description": "Non-secret payment provider toggles" },
+    "unique_constraints/{constraintId}": { "schema": "UniqueConstraint", "description": "Atomic uniqueness registry for external IDs and idempotency keys" },
+    "schema_migrations/{migrationId}": { "schema": "SchemaMigration", "description": "Applied backward-compatible schema migration records" },
+    "payment_reconciliations/{reconciliationId}": { "schema": "PaymentReconciliation", "description": "Immutable payment and Ewity settlement reconciliation ledger" },
+    "homepage_hero/{id}": { "schema": "HomepageHero", "description": "Hero banner slides" },
+    "homepage_carousel/{id}": { "schema": "HomepageCarousel", "description": "Carousel items" },
+    "homepage_onsale/{id}": { "schema": "HomepageOnSale", "description": "On-sale value band items" },
+    "homepage_bento/{id}": { "schema": "HomepageBento", "description": "Bento grid items" },
+    "homepage_social_feed/{id}": { "schema": "HomepageSocialFeed", "description": "Social feed items" },
+    "reviews/{reviewId}": { "schema": "Review", "description": "Product reviews" },
+    "discountCodes/{id}": { "schema": "DiscountCode", "description": "Promotional discount codes" },
+    "banners/{id}": { "schema": "Banner", "description": "Promotional banners" }
+  }
+}

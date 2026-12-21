@@ -1,0 +1,34 @@
+@import url('https://fonts.googleapis.com/css2?family=Raleway:wght@100;200;300;400;500;600&family=Libre+Baskerville:ital,wght@0,400;0,700;1,400&display=swap');
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Raleway", ui-sans-serif, system-ui, sans-serif;
+  --font-serif: "Libre Baskerville", serif;
+  
+  --color-luxury-bg: #F8F7F5;
+  --color-luxury-ink: #1A1A1A;
+  --color-luxury-gold: #C5A059;
+  --color-luxury-gold-dark: #9A7B4F;
+  --color-luxury-gold-hover: #D4B475;
+  --color-luxury-olive: #5A5A40;
+  --color-luxury-sand: #E6E2D3;
+}
+
+@layer base {
+  body {
+    @apply bg-luxury-bg text-luxury-ink font-sans antialiased;
+    line-height: 1.6;
+  }
+  
+  h1, h2, h3, h4, h5, h6 {
+    @apply font-serif;
+  }
+}
+
+@utility no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+  &::-webkit-scrollbar {
+    display: none;
+  }
+}

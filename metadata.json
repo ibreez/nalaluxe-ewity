@@ -1,0 +1,6 @@
+{
+  "name": "NalaLuxe",
+  "description": "A full-stack e-commerce platform with real-time order tracking, product variants, and admin dashboard.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

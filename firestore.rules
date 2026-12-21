@@ -1,0 +1,262 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isAuthenticated() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isAuthenticated() &&
+        ((request.auth.token.email == "ibryxx@gmail.com" && request.auth.token.email_verified == true) ||
+         get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin');
+    }
+
+    // ===============================================================
+    // User Rules (PII isolated to owner or admin; role locked)
+    // ===============================================================
+    match /users/{userId} {
+      function isValidUser(data) {
+        return data.uid is string && data.uid.size() > 0 && data.uid.size() <= 128 &&
+               data.email is string && data.email.size() <= 254 &&
+               data.role in ['customer', 'admin'] &&
+               (!('name' in data) || data.name == null || (data.name is string && data.name.size() <= 120)) &&
+               (!('profileImage' in data) || data.profileImage == null || (data.profileImage is string && data.profileImage.size() <= 1000)) &&
+               (!('address' in data) || data.address == null || data.address is map) &&
+               (!('wishlist' in data) || data.wishlist == null || (data.wishlist is list && data.wishlist.size() <= 200)) &&
+               (!('settings' in data) || data.settings == null || data.settings is map);
+      }
+
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin();
+      allow create: if isValidId(userId) && isVerifiedUser() && isOwner(userId) &&
+                      isValidUser(request.resource.data) &&
+                      request.resource.data.uid == request.auth.uid &&
+                      request.resource.data.role == 'customer';
+      allow update: if isValidId(userId) && isValidUser(request.resource.data) && (
+                      isAdmin() ||
+                      (isOwner(userId) &&
+                       request.resource.data.uid == resource.data.uid &&
+                       request.resource.data.role == resource.data.role &&
+                       request.resource.data.email == resource.data.email &&
+                       request.resource.data.diff(resource.data).affectedKeys().hasOnly(['name', 'profileImage', 'address', 'wishlist', 'settings']))
+                    );
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // ===============================================================
+    // Product Rules (Customers are strictly read-only; no stock/price writes)
+    // ===============================================================
+    match /products/{productId} {
+      function isValidProduct(data) {
+        return data.name is string && data.name.size() > 0 && data.name.size() <= 250 &&
+               data.price is number && data.price >= 0 &&
+               data.stock is number && data.stock >= 0 &&
+               (!('salePrice' in data) || data.salePrice == null || (data.salePrice is number && data.salePrice >= 0)) &&
+               (!('variants' in data) || data.variants == null || (data.variants is list && data.variants.size() <= 500)) &&
+               (!('images' in data) || data.images == null || (data.images is list && data.images.size() <= 50)) &&
+               (!('description' in data) || data.description == null || (data.description is string && data.description.size() <= 10000));
+      }
+
+      allow get: if isValidId(productId);
+      allow list: if true;
+      allow create, update: if isValidId(productId) && isAdmin() && isValidProduct(request.resource.data);
+      allow delete: if isValidId(productId) && isAdmin();
+    }
+
+    // ===============================================================
+    // Category Rules
+    // ===============================================================
+    match /categories/{categoryId} {
+      function isValidCategory(data) {
+        return data.name is string && data.name.size() > 0 && data.name.size() <= 100 &&
+               data.slug is string && data.slug.size() > 0 && data.slug.size() <= 100 &&
+               (!('image' in data) || data.image == null || (data.image is string && data.image.size() <= 2000)) &&
+               (!('description' in data) || data.description == null || (data.description is string && data.description.size() <= 1000));
+      }
+
+      allow get: if isValidId(categoryId);
+      allow list: if true;
+      allow create, update: if isValidId(categoryId) && isAdmin() && isValidCategory(request.resource.data);
+      allow delete: if isValidId(categoryId) && isAdmin();
+    }
+
+    // ===============================================================
+    // Order Rules (Creation is SERVER-ONLY via /api/orders/create)
+    // Prevents customers from altering prices, discounts, stock, ownership, or payment status
+    // ===============================================================
+    match /orders/{orderId} {
+      function isValidOrderUpdate(data) {
+        return data.userId == resource.data.userId &&
+               data.total == resource.data.total &&
+               data.status in ['Processing', 'Shipped', 'Delivered', 'Cancelled'] &&
+               data.paymentMethod in ['cod', 'bank_transfer', 'bml'];
+      }
+
+      allow get: if isValidId(orderId) && isAuthenticated() && (isOwner(resource.data.userId) || isAdmin());
+      allow list: if isAuthenticated() && (resource.data.userId == request.auth.uid || isAdmin());
+      allow create: if false; // Server-side Admin SDK only (/api/orders/create)
+      allow update: if isValidId(orderId) && isAdmin() && isValidOrderUpdate(request.resource.data);
+      allow delete: if isValidId(orderId) && isAdmin();
+    }
+
+    // ===============================================================
+    // Settings Rules (Server/Admin only — never readable by customers)
+    // ===============================================================
+    match /settings/{settingId} {
+      allow read, write: if isValidId(settingId) && isAdmin();
+    }
+
+    // ===============================================================
+    // Integration, Sync, Webhook, Payment & Audit Collections
+    // Written strictly by server-side Admin SDK; readable by admins only
+    // ===============================================================
+    match /ewity_sync_logs/{logId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    match /webhook_events/{eventId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    match /audit_logs/{logId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    match /integration_locks/{lockId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    match /payments/{paymentId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    match /payment_configs/{providerId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    match /unique_constraints/{constraintId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    match /schema_migrations/{migrationId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+    match /payment_reconciliations/{reconciliationId} {
+      allow read: if isAdmin();
+      allow write: if false;
+    }
+
+    // ===============================================================
+    // Homepage Rules (Public storefront read, admin write)
+    // ===============================================================
+    match /homepage_hero/{id} {
+      allow read: if true;
+      allow write: if isValidId(id) && isAdmin();
+    }
+    match /homepage_carousel/{id} {
+      allow read: if true;
+      allow write: if isValidId(id) && isAdmin();
+    }
+    match /homepage_onsale/{id} {
+      allow read: if true;
+      allow write: if isValidId(id) && isAdmin();
+    }
+    match /homepage_bento/{id} {
+      allow read: if true;
+      allow write: if isValidId(id) && isAdmin();
+    }
+    match /homepage_social_feed/{id} {
+      allow read: if true;
+      allow write: if isValidId(id) && isAdmin();
+    }
+
+    // ===============================================================
+    // Review Rules
+    // ===============================================================
+    match /reviews/{reviewId} {
+      function isValidReview(data) {
+        return data.productId is string && data.productId.size() <= 128 &&
+               data.userId is string && data.userId.size() <= 128 &&
+               data.userName is string && data.userName.size() > 0 && data.userName.size() <= 120 &&
+               data.rating is number && data.rating >= 1 && data.rating <= 5 &&
+               data.comment is string && data.comment.size() > 0 && data.comment.size() <= 1000 &&
+               data.createdAt is timestamp;
+      }
+
+      allow read: if true;
+      allow create: if isValidId(reviewId) && isVerifiedUser() &&
+                      request.auth.uid == request.resource.data.userId &&
+                      isValidReview(request.resource.data);
+      allow update: if isValidId(reviewId) && isVerifiedUser() &&
+                      request.auth.uid == resource.data.userId &&
+                      request.resource.data.diff(resource.data).affectedKeys().hasOnly(['comment', 'rating']) &&
+                      isValidReview(request.resource.data);
+      allow delete: if isValidId(reviewId) && isAuthenticated() &&
+                      (request.auth.uid == resource.data.userId || isAdmin());
+    }
+
+    // ===============================================================
+    // Discount Code Rules (Public read for validation; server/admin writes only)
+    // ===============================================================
+    match /discountCodes/{codeId} {
+      function isValidDiscountCode(data) {
+        return data.code is string && data.code.size() > 0 && data.code.size() <= 50 &&
+               data.type in ['percentage', 'fixed'] &&
+               data.value is number && data.value > 0 &&
+               data.startDate is timestamp &&
+               data.endDate is timestamp &&
+               data.isActive is bool &&
+               (!('usageLimit' in data) || data.usageLimit == null || data.usageLimit is number) &&
+               (!('usageCount' in data) || data.usageCount == null || data.usageCount is number) &&
+               (!('minOrderAmount' in data) || data.minOrderAmount == null || data.minOrderAmount is number);
+      }
+
+      allow read: if true;
+      allow create, update: if isValidId(codeId) && isAdmin() && isValidDiscountCode(request.resource.data);
+      allow delete: if isValidId(codeId) && isAdmin();
+    }
+
+    // ===============================================================
+    // Banner Rules
+    // ===============================================================
+    match /banners/{bannerId} {
+      function isValidBanner(data) {
+        return data.title is string && data.title.size() > 0 && data.title.size() <= 200 &&
+               data.placement in ['global_header', 'cart_page', 'category_page'] &&
+               data.isActive is bool &&
+               data.startDate is timestamp &&
+               data.endDate is timestamp &&
+               (!('discountCodeId' in data) || data.discountCodeId == null || (data.discountCodeId is string && data.discountCodeId.size() <= 128)) &&
+               (!('minCartValue' in data) || data.minCartValue == null || data.minCartValue is number) &&
+               (!('imageUrl' in data) || data.imageUrl == null || (data.imageUrl is string && data.imageUrl.size() <= 2000)) &&
+               (!('bgColor' in data) || data.bgColor == null || (data.bgColor is string && data.bgColor.size() <= 20)) &&
+               (!('textColor' in data) || data.textColor == null || (data.textColor is string && data.textColor.size() <= 20));
+      }
+
+      allow read: if true;
+      allow create, update: if isValidId(bannerId) && isAdmin() && isValidBanner(request.resource.data);
+      allow delete: if isValidId(bannerId) && isAdmin();
+    }
+  }
+}
