@@ -5,6 +5,14 @@ import {
 } from './ewityCatalogueSyncService.js';
 import { reconcilePendingEwityOrders } from './ewityOrderService.js';
 import { reconcileAwaitingEwityPayments } from './payments/paymentService.js';
+import {
+  acquireDistributedLease,
+  buildLeaseOwnerId,
+  releaseDistributedLease,
+} from './db/distributedLease.js';
+
+const ORDER_POLL_LEASE_DOC_PATH = 'integration_locks/ewity_order_poll';
+const ORDER_POLL_LEASE_MS = 60 * 1000; // 60s lease; safe expiry if an instance crashes mid-poll
 
 let syncTimer: ReturnType<typeof setInterval> | null = null;
 let startupTimer: ReturnType<typeof setTimeout> | null = null;
@@ -20,7 +28,22 @@ const INITIAL_ORDER_POLL_DELAY_MS = 8_000;
 async function runOrderPollTick() {
   if (isOrderPollRunning) return;
   isOrderPollRunning = true;
+  const leaseOwner = buildLeaseOwnerId('order_poll:scheduler');
+  let leaseAcquired = false;
   try {
+    const lease = await acquireDistributedLease(
+      ORDER_POLL_LEASE_DOC_PATH,
+      leaseOwner,
+      ORDER_POLL_LEASE_MS
+    );
+    if (!lease.acquired) {
+      console.log(
+        '[EwityScheduler] Skipping order poll tick — another instance/revision holds the lease.'
+      );
+      return;
+    }
+    leaseAcquired = true;
+
     const orderStats = await reconcilePendingEwityOrders();
     if (orderStats.retried > 0 || orderStats.changed > 0) {
       console.log(
@@ -40,6 +63,14 @@ async function runOrderPollTick() {
       err instanceof Error ? err.message : err
     );
   } finally {
+    if (leaseAcquired) {
+      await releaseDistributedLease(ORDER_POLL_LEASE_DOC_PATH, leaseOwner).catch((err) => {
+        console.warn(
+          '[EwityScheduler] Failed to release order poll lease:',
+          err instanceof Error ? err.message : err
+        );
+      });
+    }
     isOrderPollRunning = false;
   }
 }

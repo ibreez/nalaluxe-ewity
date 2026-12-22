@@ -11,6 +11,11 @@ import {
   claimOrGetUniqueConstraint,
   releaseUniqueConstraint,
 } from './db/uniqueConstraints.js';
+import {
+  acquireDistributedLease,
+  buildLeaseOwnerId,
+  releaseDistributedLease,
+} from './db/distributedLease.js';
 
 export type SyncType = 'full' | 'incremental' | 'webhook' | 'manual';
 
@@ -226,50 +231,22 @@ async function acquireLock(ownerId: string): Promise<boolean> {
   if (inProcessSyncRunning) return false;
   inProcessSyncRunning = true;
 
-  const lockRef = adminDb.doc(LOCK_DOC_PATH);
   try {
-    const acquired = await adminDb.runTransaction(async (tx) => {
-      const snap = await tx.get(lockRef);
-      const now = Date.now();
-      if (snap.exists) {
-        const data = snap.data() || {};
-        const expiresAtMs =
-          typeof data.expiresAtMs === 'number' ? data.expiresAtMs : 0;
-        if (data.running === true && expiresAtMs > now) {
-          return false;
-        }
-      }
-      tx.set(lockRef, {
-        running: true,
-        ownerId,
-        startedAtMs: now,
-        expiresAtMs: now + LOCK_LEASE_MS,
-        updatedAt: FieldValue.serverTimestamp(),
-      });
-      return true;
-    });
-
-    if (!acquired) {
+    const res = await acquireDistributedLease(LOCK_DOC_PATH, ownerId, LOCK_LEASE_MS);
+    if (!res.acquired) {
       inProcessSyncRunning = false;
     }
-    return acquired;
+    return res.acquired;
   } catch (err) {
     inProcessSyncRunning = false;
     throw err;
   }
 }
 
-async function releaseLock() {
+async function releaseLock(ownerId: string) {
   inProcessSyncRunning = false;
   try {
-    await adminDb.doc(LOCK_DOC_PATH).set(
-      {
-        running: false,
-        expiresAtMs: 0,
-        updatedAt: FieldValue.serverTimestamp(),
-      },
-      { merge: true }
-    );
+    await releaseDistributedLease(LOCK_DOC_PATH, ownerId);
   } catch (err) {
     console.warn('[EwitySync] Failed to release lock:', err);
   }
@@ -692,7 +669,7 @@ export async function runFullCatalogueSync(
     throw new EwityConfigError(status.missingVars);
   }
 
-  const lockOwner = `${syncType}:${triggeredBy}:${Date.now()}`;
+  const lockOwner = buildLeaseOwnerId(`${syncType}:${triggeredBy}`);
   const acquired = await acquireLock(lockOwner);
   if (!acquired) {
     throw new Error('Another Ewity catalogue sync is already in progress.');
@@ -864,7 +841,7 @@ export async function runFullCatalogueSync(
 
     throw err;
   } finally {
-    await releaseLock();
+    await releaseLock(lockOwner);
   }
 }
 
@@ -884,7 +861,7 @@ export async function runIncrementalVariantLookup(
     throw new EwityConfigError(status.missingVars);
   }
 
-  const lockOwner = `incremental:${triggeredBy}:${Date.now()}`;
+  const lockOwner = buildLeaseOwnerId(`incremental:${triggeredBy}`);
   const acquired = await acquireLock(lockOwner);
   if (!acquired) {
     throw new Error('Another Ewity catalogue sync is already in progress.');
@@ -1043,7 +1020,7 @@ export async function runIncrementalVariantLookup(
       completedAt,
     };
   } finally {
-    await releaseLock();
+    await releaseLock(lockOwner);
   }
 }
 
