@@ -125,12 +125,18 @@ export default function AdminEwity() {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [expandedLogId, setExpandedLogId] = useState<string | null>(null);
 
+  const isPreviewHost =
+    typeof window !== 'undefined' && /^ais-(dev|pre)-/i.test(window.location.hostname);
   const webhookUrl =
     typeof window !== 'undefined' ? `${window.location.origin}/api/webhooks/ewity` : '/api/webhooks/ewity';
   const connectUrl =
     typeof window !== 'undefined'
       ? `${window.location.origin}/api/integrations/ewity/connect`
       : '/api/integrations/ewity/connect';
+  const appUiUrl =
+    typeof window !== 'undefined'
+      ? `${window.location.origin}/api/integrations/ewity/app-ui`
+      : '/api/integrations/ewity/app-ui';
 
   const fetchStatus = useCallback(async () => {
     try {
@@ -657,9 +663,22 @@ export default function AdminEwity() {
           </span>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        {isPreviewHost && (
+          <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 flex items-start space-x-3">
+            <AlertTriangle size={18} className="text-amber-600 flex-shrink-0 mt-0.5" />
+            <div className="text-xs text-amber-900 space-y-1">
+              <p className="font-bold">Preview URL detected — do not register these URLs in Ewity yet</p>
+              <p className="text-amber-800">
+                This preview/shared host intercepts unauthenticated requests with an <span className="font-mono">HTTP 302</span> redirect to <span className="font-mono">/__cookie_check.html</span> and blocks cross-origin embedding. Publish the app to a public HTTPS URL and copy these endpoints from that published URL before registering them in Ewity.
+              </p>
+            </div>
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
           {[
-            { key: 'webhook', label: 'Catalogue Webhook URL', value: webhookUrl },
+            { key: 'app_ui', label: 'App UI URL', value: appUiUrl },
+            { key: 'webhook', label: 'Webhook URL', value: webhookUrl },
             { key: 'connect', label: 'App Connect URL', value: connectUrl },
           ].map((endpoint) => (
             <div

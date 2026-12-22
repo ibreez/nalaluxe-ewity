@@ -43,6 +43,12 @@ import {
   processClaimedEwityWebhook,
   verifyEwityWebhookSignature,
 } from './server/webhookService.js';
+import {
+  buildAppUiPageDocument,
+  buildAppUiTabDocument,
+  handleAppUiAction,
+  verifyEwityContextJwt,
+} from './server/ewityAppUiService.js';
 import { createServerOrder } from './server/orderService.js';
 import {
   submitOrderToEwity,
@@ -157,6 +163,11 @@ async function startServer() {
     name: 'api_admin',
     windowMs: 60_000,
     max: 120,
+  });
+
+  // Lightweight Cloud Run health check (no database calls, no sensitive details, unthrottled)
+  app.get('/api/health', (_req, res) => {
+    res.status(200).json({ status: 'ok' });
   });
 
   app.use('/api', generalApiLimiter);
@@ -1085,6 +1096,92 @@ async function startServer() {
       return res.status(401).json({ error: verified.reason || 'Invalid signature.' });
     }
     res.status(200).json({ ok: true, status: 'verified' });
+  });
+
+  // Ewity App UI URL (v1 native UI documents + action handler)
+  // Official spec: https://ewity-api.readme.io/docs/app-ui
+  app.get('/api/integrations/ewity/app-ui', async (req: AuthenticatedRequest, res) => {
+    const cfg = getEwityConfigStatus();
+    if (!cfg.webhookConfigured) {
+      return res.status(503).json({
+        error: 'EWITY_WEBHOOK_SECRET is not configured yet.',
+        code: 'APP_UI_NOT_CONFIGURED',
+      });
+    }
+
+    const sigCheck = verifyEwityWebhookSignature(Buffer.alloc(0), req.header('X-Ewity-Signature'));
+    if (!sigCheck.ok) {
+      return res.status(401).json({ error: sigCheck.reason || 'Invalid signature.' });
+    }
+
+    const contextHeader = req.header('X-Ewity-Context');
+    let claims = null;
+    if (contextHeader) {
+      const ctxCheck = verifyEwityContextJwt(contextHeader);
+      if (ctxCheck.ok === false) {
+        return res.status(401).json({ error: ctxCheck.reason });
+      }
+      claims = ctxCheck.claims;
+    }
+
+    try {
+      const rawTab = typeof req.query.tab === 'string' ? req.query.tab.trim().toLowerCase() : '';
+      if (!rawTab) {
+        return res.status(200).json(buildAppUiPageDocument());
+      }
+      if (!['overview', 'orders', 'products'].includes(rawTab)) {
+        return res.status(404).json({ error: `Unknown tab "${rawTab}".` });
+      }
+      const tabDoc = await buildAppUiTabDocument(rawTab, claims);
+      return res.status(200).json(tabDoc);
+    } catch (err) {
+      const formatted = formatAdminFirestoreError(err);
+      return res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
+    }
+  });
+
+  app.post('/api/integrations/ewity/app-ui', async (req: AuthenticatedRequest, res) => {
+    const cfg = getEwityConfigStatus();
+    if (!cfg.webhookConfigured) {
+      return res.status(503).json({
+        error: 'EWITY_WEBHOOK_SECRET is not configured yet.',
+        code: 'APP_UI_NOT_CONFIGURED',
+      });
+    }
+
+    const rawBody = req.rawBody ?? Buffer.alloc(0);
+    const sigCheck = verifyEwityWebhookSignature(rawBody, req.header('X-Ewity-Signature'));
+    if (!sigCheck.ok) {
+      return res.status(401).json({ error: sigCheck.reason || 'Invalid signature.' });
+    }
+
+    const contextHeader = req.header('X-Ewity-Context');
+    let claims = null;
+    if (contextHeader) {
+      const ctxCheck = verifyEwityContextJwt(contextHeader);
+      if (ctxCheck.ok === false) {
+        return res.status(401).json({ error: ctxCheck.reason });
+      }
+      claims = ctxCheck.claims;
+    }
+
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const actionId = typeof body.action_id === 'string' ? body.action_id.trim() : '';
+    if (!actionId || actionId.length > 100) {
+      return res.status(422).json({ message: 'Valid action_id is required.' });
+    }
+
+    try {
+      const payload =
+        body.payload && typeof body.payload === 'object' && !Array.isArray(body.payload)
+          ? (body.payload as Record<string, unknown>)
+          : undefined;
+      const result = await handleAppUiAction({ actionId, payload, claims });
+      return res.status(result.status).json(result.body);
+    } catch (err) {
+      const formatted = formatAdminFirestoreError(err);
+      return res.status(formatted.status).json({ message: formatted.message });
+    }
   });
 
   // =========================================================================

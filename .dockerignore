@@ -1,0 +1,21 @@
+# Dependencies and build artifacts (rebuilt inside Docker)
+node_modules
+dist
+build
+coverage
+
+# Local secrets and environment files (never bake secrets into container images)
+.env
+.env.*
+!.env.example
+
+# Version control and workspace metadata
+.git
+.gitignore
+.aistudio
+.firebaserc
+*.log
+.DS_Store
+
+# Documentation and tests not needed at runtime
+*.md

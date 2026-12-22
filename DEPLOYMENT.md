@@ -253,3 +253,139 @@ Operational rules:
 - [ ] When ready: supply **Ewity POS** credentials, register webhook, run sandbox sync & test order.
 - [ ] When ready: supply **BML** official documentation & sandbox credentials, implement official payload/signature handling, verify sandbox E2E before enabling production.
 - [ ] Run targeted non-breaking `npm audit` upgrades and plan pagination in `AdminOrders.tsx` as order volume scales.
+
+---
+
+## 10. Phase 9 — Dedicated Google Cloud Run Deployment Runbook
+
+> **Why deploy outside AI Studio preview?** Preview/shared URLs (`ais-dev-*` / `ais-pre-*`) sit behind Google Frontend's cookie-check proxy, which intercepts external requests (including Ewity App UI and webhooks) with `HTTP 302` → `/__cookie_check.html` and injects a restrictive `frame-ancestors` CSP. Deploying the included `Dockerfile` to a dedicated Cloud Run service bypasses that proxy while preserving Firebase Auth, Firestore, and all application features.
+
+### 10.1 Set Shell Variables (no hardcoded values)
+
+```bash
+export PROJECT_ID="gen-lang-client-0564185396"   # Confirm this is the intended Firebase/GCP project
+export REGION="asia-southeast1"
+export SERVICE_NAME="ewity-sync"
+export SA_NAME="ewity-sync-runner"
+export SA_EMAIL="${SA_NAME}@${PROJECT_ID}.iam.gserviceaccount.com"
+```
+
+### 10.2 Verify Auth, Billing & Enable Required APIs
+
+```bash
+gcloud auth list
+gcloud config set project "${PROJECT_ID}"
+gcloud billing projects describe "${PROJECT_ID}"
+gcloud services enable \
+  run.googleapis.com \
+  artifactregistry.googleapis.com \
+  cloudbuild.googleapis.com \
+  secretmanager.googleapis.com
+gcloud run services list --region="${REGION}"
+```
+
+### 10.3 Create Least-Privilege Cloud Run Service Account
+
+`server/firebaseAdmin.ts` uses **Application Default Credentials** (`initializeApp({ projectId })`) and reads the project & named database ID from `firebase-applet-config.json`. **No Firebase Admin private key JSON file is required on Cloud Run.**
+
+```bash
+gcloud iam service-accounts create "${SA_NAME}" \
+  --display-name="ewity-sync Cloud Run runtime"
+
+# Firestore read/write access on the existing Firebase project
+gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+  --member="serviceAccount:${SA_EMAIL}" \
+  --role="roles/datastore.user"
+
+# Only needed if backend routes manage Firebase Auth users directly
+# gcloud projects add-iam-policy-binding "${PROJECT_ID}" \
+#   --member="serviceAccount:${SA_EMAIL}" \
+#   --role="roles/firebaseauth.admin"
+```
+
+### 10.4 Store Backend Secrets in Secret Manager
+
+Create each required secret with its **real** value (never commit or paste secrets into files, logs, or `VITE_*` variables). Grant the runtime service account `roles/secretmanager.secretAccessor` **per secret**:
+
+```bash
+# Required for Ewity App UI, Connect POST, and Webhook signature/JWT verification
+printf '%s' "$EWITY_WEBHOOK_SECRET_VALUE" | gcloud secrets create EWITY_WEBHOOK_SECRET --data-file=-
+
+# Required by the current platform-v1 Ewity client (server/ewityClient.ts)
+# NOTE: Do NOT substitute Ewity Apps API keys for legacy platform-v1 tokens.
+printf '%s' "$EWITY_PLATFORM_TOKEN_VALUE" | gcloud secrets create EWITY_PLATFORM_TOKEN --data-file=-
+printf '%s' "$EWITY_ONLINE_LOCATION_ID_VALUE" | gcloud secrets create EWITY_ONLINE_LOCATION_ID --data-file=-
+
+# Required for server-side receipt verification (/api/verify-receipt)
+printf '%s' "$GEMINI_API_KEY_VALUE" | gcloud secrets create GEMINI_API_KEY --data-file=-
+
+# Optional (create only if using Telegram webhooks)
+# printf '%s' "$TELEGRAM_WEBHOOK_SECRET_VALUE" | gcloud secrets create TELEGRAM_WEBHOOK_SECRET --data-file=-
+
+# Grant per-secret read access to the Cloud Run service account
+for SECRET in EWITY_WEBHOOK_SECRET EWITY_PLATFORM_TOKEN EWITY_ONLINE_LOCATION_ID GEMINI_API_KEY; do
+  gcloud secrets add-iam-policy-binding "${SECRET}" \
+    --member="serviceAccount:${SA_EMAIL}" \
+    --role="roles/secretmanager.secretAccessor"
+done
+```
+
+### 10.5 Deploy to Cloud Run (Single Instance for In-Process Scheduler)
+
+The repository's `Dockerfile` uses a multi-stage `node:22-slim` build, runs as the non-root `node` user, binds to `0.0.0.0:$PORT`, serves static `dist/` assets with SPA routing and JSON `404` on unknown `/api/*` paths, and invokes `node --import tsx server.ts` directly so Cloud Run `SIGTERM` triggers graceful shutdown.
+
+```bash
+gcloud run deploy "${SERVICE_NAME}" \
+  --source . \
+  --region "${REGION}" \
+  --platform managed \
+  --ingress all \
+  --allow-unauthenticated \
+  --service-account "${SA_EMAIL}" \
+  --port 8080 \
+  --timeout 60 \
+  --concurrency 80 \
+  --min-instances 1 \
+  --max-instances 1 \
+  --no-cpu-throttling \
+  --set-env-vars "NODE_ENV=production,EWITY_API_BASE_URL=https://api.ewitypos.com/platform-v1,EWITY_SYNC_INTERVAL_MINUTES=15,EWITY_ORDER_POLL_INTERVAL_SECONDS=45,EWITY_ENABLE_SCHEDULER=true,BML_ENABLED=false,BML_ENVIRONMENT=sandbox" \
+  --set-secrets "EWITY_WEBHOOK_SECRET=EWITY_WEBHOOK_SECRET:latest,EWITY_PLATFORM_TOKEN=EWITY_PLATFORM_TOKEN:latest,EWITY_ONLINE_LOCATION_ID=EWITY_ONLINE_LOCATION_ID:latest,GEMINI_API_KEY=GEMINI_API_KEY:latest"
+```
+
+After deployment, read the actual Cloud Run URL and set `APP_URL`:
+
+```bash
+export CLOUD_RUN_URL="$(gcloud run services describe "${SERVICE_NAME}" --region "${REGION}" --format='value(status.url)')"
+gcloud run services update "${SERVICE_NAME}" \
+  --region "${REGION}" \
+  --update-env-vars "APP_URL=${CLOUD_RUN_URL}"
+echo "Cloud Run URL: ${CLOUD_RUN_URL}"
+echo "App UI URL:    ${CLOUD_RUN_URL}/api/integrations/ewity/app-ui"
+echo "Webhook URL:   ${CLOUD_RUN_URL}/api/webhooks/ewity"
+echo "Connect URL:   ${CLOUD_RUN_URL}/api/integrations/ewity/connect"
+```
+
+> **Optional Cloud Run HTTP probes:** Point startup and liveness probes at `GET /api/health` (port `8080`), which returns `200 {"status":"ok"}` without hitting Firestore or rate limits.
+
+> **Scaling note:** If you later scale beyond `max-instances=1`, set `EWITY_ENABLE_SCHEDULER=false` and run sync/reconciliation via Google Cloud Scheduler instead.
+
+### 10.6 Post-Deployment HTTP Verification
+
+Run these checks against `${CLOUD_RUN_URL}` to confirm **zero redirects** (`301`/`302`/`307`/`308`) and direct Express JSON responses:
+
+```bash
+# 1. Health check (expect HTTP 200 {"status":"ok"})
+curl -sS -i --max-time 10 "${CLOUD_RUN_URL}/api/health"
+
+# 2. App UI endpoint without signature (expect HTTP 401 JSON, NO Location header, NO frame-ancestors block)
+curl -sS -i --max-time 10 "${CLOUD_RUN_URL}/api/integrations/ewity/app-ui?page=home"
+
+# 3. Webhook endpoint without valid body/signature (expect HTTP 400 or 401 JSON, NO redirect)
+curl -sS -i --max-time 10 -X POST -H "Content-Type: application/json" -d '{}' "${CLOUD_RUN_URL}/api/webhooks/ewity"
+
+# 4. Connect endpoint GET (expect HTTP 200 JSON, NO redirect)
+curl -sS -i --max-time 10 "${CLOUD_RUN_URL}/api/integrations/ewity/connect"
+```
+
+Finally, register the three printed HTTPS URLs in the Ewity Developer Portal and open **ewity-sync** inside Ewity POS to verify the live native tabbed App UI renders end-to-end.
+
