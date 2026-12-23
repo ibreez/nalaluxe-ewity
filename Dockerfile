@@ -1,10 +1,10 @@
 # syntax=docker/dockerfile:1
 
-# Stage 1: Install dependencies and build the React/Vite storefront bundle
+# Stage 1: Install all dependencies (including build-only Vite/Tailwind/TypeScript) and build frontend
 FROM node:22-slim AS builder
 WORKDIR /app
 
-COPY package.json package-lock.json ./
+COPY package.json package-lock.json .npmrc ./
 RUN npm ci
 
 COPY index.html vite.config.ts tsconfig.json ./
@@ -14,16 +14,16 @@ COPY firebase-applet-config.json ./
 
 RUN npm run build
 
-# Stage 2: Production runtime container
+# Stage 2: Minimal production runtime (production dependencies + tsx loader, no Vite/TypeScript/Tailwind)
 FROM node:22-slim AS runtime
 WORKDIR /app
 
 ENV NODE_ENV=production
 ENV PORT=8080
 
-# Keep installed dependencies (including tsx and top-level server imports) matching the lockfile
-COPY --from=builder /app/package.json /app/package-lock.json ./
-COPY --from=builder /app/node_modules ./node_modules
+COPY package.json package-lock.json .npmrc ./
+RUN npm ci --omit=dev && npm cache clean --force
+
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/firebase-applet-config.json ./firebase-applet-config.json
 COPY --from=builder /app/tsconfig.json ./tsconfig.json
