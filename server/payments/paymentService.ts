@@ -11,6 +11,11 @@ import {
   getEwityConfigStatus,
   isEwityOrderAcceptedOrProgressed,
 } from '../ewityClient.js';
+import {
+  ewitySyncProxyClient,
+  isEwityProxyMode,
+  redactSensitiveText,
+} from '../ewitySyncProxyClient.js';
 import { codPaymentProvider } from './codProvider.js';
 import { bankTransferPaymentProvider } from './bankTransferProvider.js';
 import { bmlPaymentProvider } from './bmlProvider.js';
@@ -1161,8 +1166,35 @@ export async function reconcileCodPaymentCollection(params: {
   });
 
   // Immediately attempt Ewity settlement ONLY if Ewity order is accepted & billed.
-  // If Ewity has not accepted/billed yet, recordPaymentInEwity cleanly parks it as awaiting_ewity_settlement.
-  const settlement = await recordPaymentInEwity(params.paymentId, params.actorUid);
+  // In proxy mode, delegate over OIDC to ewity-sync so nalaluxe holds no Ewity credentials.
+  // If Ewity has not accepted/billed yet or ewity-sync is unreachable, keep COD collected safely as awaiting_ewity_settlement.
+  const settlement = isEwityProxyMode()
+    ? await ewitySyncProxyClient
+        .settlePayment(
+          params.paymentId,
+          {},
+          { uid: params.actorUid, email: params.actorEmail }
+        )
+        .then((res) => ({
+          settled: Boolean(res.settled),
+          ewitySettlementStatus: String(
+            res.ewitySettlementStatus || 'awaiting_ewity_settlement'
+          ) as EwitySettlementStatus,
+          reason:
+            typeof res.reason === 'string'
+              ? redactSensitiveText(res.reason)
+              : undefined,
+        }))
+        .catch((err) => ({
+          settled: false,
+          ewitySettlementStatus: 'awaiting_ewity_settlement' as EwitySettlementStatus,
+          reason: redactSensitiveText(
+            err instanceof Error
+              ? err.message
+              : 'ewity-sync is temporarily unavailable; settlement will retry.'
+          ),
+        }))
+    : await recordPaymentInEwity(params.paymentId, params.actorUid);
 
   return {
     paymentId: params.paymentId,

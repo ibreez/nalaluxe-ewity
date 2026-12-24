@@ -2,6 +2,11 @@ import { FieldValue, Timestamp } from 'firebase-admin/firestore';
 import { adminDb } from './firebaseAdmin.js';
 import { submitOrderToEwity } from './ewityOrderService.js';
 import {
+  ewitySyncProxyClient,
+  isEwityProxyMode,
+  redactSensitiveText,
+} from './ewitySyncProxyClient.js';
+import {
   assertPaymentMethodAllowedForCheckout,
   createOrderPaymentRecord,
 } from './payments/paymentService.js';
@@ -574,14 +579,32 @@ export async function createServerOrder(
   });
 
   // Submit to Ewity POS right after local order creation commits.
-  // Never discards the customer's local order if Ewity is unconfigured or temporarily unreachable.
-  const ewityResult = await submitOrderToEwity(created.orderId, 'checkout').catch((err) => ({
-    syncStatus: 'failed' as const,
-    ewityOrderId: null,
-    ewityOrderNumber: null,
-    ewityStatus: null,
-    error: err instanceof Error ? err.message : String(err),
-  }));
+  // In proxy mode, delegate over OIDC to ewity-sync so nalaluxe holds no Ewity credentials.
+  // Never discards the customer's local order if Ewity/ewity-sync is unconfigured or temporarily unreachable.
+  const ewityResult = isEwityProxyMode()
+    ? await ewitySyncProxyClient
+        .submitOrder(created.orderId, { uid: 'checkout', email: null })
+        .then((res) => ({
+          syncStatus: String(res.syncStatus || 'failed'),
+          ewityOrderId: (res.ewityOrderId as string | null | undefined) ?? null,
+          ewityOrderNumber: (res.ewityOrderNumber as string | null | undefined) ?? null,
+          ewityStatus: (res.ewityStatus as string | null | undefined) ?? null,
+          error: typeof res.error === 'string' ? redactSensitiveText(res.error) : null,
+        }))
+        .catch((err) => ({
+          syncStatus: 'failed' as const,
+          ewityOrderId: null,
+          ewityOrderNumber: null,
+          ewityStatus: null,
+          error: redactSensitiveText(err instanceof Error ? err.message : String(err)),
+        }))
+    : await submitOrderToEwity(created.orderId, 'checkout').catch((err) => ({
+        syncStatus: 'failed' as const,
+        ewityOrderId: null,
+        ewityOrderNumber: null,
+        ewityStatus: null,
+        error: err instanceof Error ? err.message : String(err),
+      }));
 
   return {
     ...created,

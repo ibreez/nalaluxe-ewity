@@ -22,18 +22,8 @@ import {
   stripHeaderNewlines,
 } from './server/validation.js';
 import { createRateLimiter } from './server/rateLimit.js';
+import { getEwityConfigStatus } from './server/ewityClient.js';
 import {
-  ewityClient,
-  EwityApiError,
-  EwityConfigError,
-  getEwityConfigStatus,
-} from './server/ewityClient.js';
-import {
-  getSafeEwityDashboardState,
-  runFullCatalogueSync,
-} from './server/ewityCatalogueSyncService.js';
-import {
-  restartEwityScheduler,
   startEwityScheduler,
   stopEwityScheduler,
   trackBackgroundJob,
@@ -51,11 +41,10 @@ import {
   verifyEwityContextJwt,
 } from './server/ewityAppUiService.js';
 import { createServerOrder } from './server/orderService.js';
-import {
-  submitOrderToEwity,
-  syncOrderWithEwity,
-  validateCartAuthoritative,
-} from './server/ewityOrderService.js';
+import { validateCartAuthoritative } from './server/ewityOrderService.js';
+import { createEwityAdminRouter } from './server/ewityAdminProxyRoutes.js';
+import { createEwityInternalRouter } from './server/ewityInternalRoutes.js';
+import { getEwitySyncServiceUrl, isEwityProxyMode } from './server/ewitySyncProxyClient.js';
 import {
   escapeMarkdownV2,
   getPublicTelegramInfo,
@@ -72,7 +61,6 @@ import {
   listAvailablePaymentMethods,
   processBmlWebhookEvent,
   reconcileCodPaymentCollection,
-  recordPaymentInEwity,
   refundOrderPayment,
   verifyOrderPaymentForUser,
 } from './server/payments/paymentService.js';
@@ -827,203 +815,39 @@ async function startServer() {
   });
 
   // =========================================================================
-  // 7. Phase 1 — Ewity POS Integration Admin API
+  // 7. Ewity POS Integration Admin API (proxied to ewity-sync in proxy mode)
   // =========================================================================
-  app.get('/api/admin/integrations/ewity/status', requireAdmin, async (_req, res) => {
-    try {
-      const state = await getSafeEwityDashboardState();
-      res.json(state);
-    } catch (err) {
-      const formatted = formatAdminFirestoreError(err);
-      res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
-    }
-  });
-
-  app.get('/api/admin/integrations/ewity/stores', requireAdmin, async (_req, res) => {
-    try {
-      const status = getEwityConfigStatus();
-      if (!status.hasToken) {
-        return res.status(424).json({
-          error: 'EWITY_PLATFORM_TOKEN is not configured yet.',
-          code: 'EWITY_NOT_CONFIGURED',
-          missingVars: ['EWITY_PLATFORM_TOKEN'],
-        });
-      }
-      const result = await ewityClient.testConnection();
-      res.json(result);
-    } catch (err) {
-      if (err instanceof EwityConfigError) {
-        return res.status(424).json({
-          error: err.message,
-          code: err.code,
-          missingVars: err.missingVars,
-        });
-      }
-      if (err instanceof EwityApiError) {
-        return res.status(err.status >= 400 && err.status < 600 ? err.status : 502).json({
-          error: err.message,
-          code: err.code,
-        });
-      }
-      const message = err instanceof Error ? err.message : 'Failed to connect to Ewity.';
-      res.status(502).json({ error: message, code: 'EWITY_CONNECTION_FAILED' });
-    }
-  });
-
-  app.post('/api/admin/integrations/ewity/config', requireAdmin, async (req: AuthenticatedRequest, res) => {
-    const { selectedLocationId, selectedLocationName } = req.body || {};
-    if (selectedLocationId !== undefined && selectedLocationId !== null && !isValidId(String(selectedLocationId))) {
-      return res.status(400).json({ error: 'Invalid online location ID format.' });
-    }
-
-    try {
-      await adminDb.doc('settings/ewity_config').set(
-        {
-          selectedLocationId: selectedLocationId ? String(selectedLocationId).trim() : null,
-          selectedLocationName: selectedLocationName
-            ? String(selectedLocationName).trim().slice(0, 120)
-            : null,
-          updatedBy: req.authUser!.uid,
-          updatedAt: FieldValue.serverTimestamp(),
-        },
-        { merge: true }
-      );
-
-      await writeAuditLog(
-        req.authUser!.uid,
-        req.authUser!.email,
-        'ewity.config.updated',
-        'settings/ewity_config',
-        { selectedLocationId: selectedLocationId || null }
-      );
-
-      // Restarts the scheduler on the handling instance only; other instances pick up
-      // saved settings/ewity_config changes on their next scheduled tick.
-      void restartEwityScheduler();
-
-      res.json({ success: true });
-    } catch (err) {
-      const formatted = formatAdminFirestoreError(err);
-      res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
-    }
-  });
-
-  app.post('/api/admin/integrations/ewity/sync', requireAdmin, async (req: AuthenticatedRequest, res) => {
-    const overrideLocationId = req.body?.locationId ? String(req.body.locationId).trim() : undefined;
-    if (overrideLocationId && !isValidId(overrideLocationId)) {
-      return res.status(400).json({ error: 'Invalid locationId format.' });
-    }
-
-    try {
-      const result = await runFullCatalogueSync('manual', req.authUser!.uid, overrideLocationId);
-      await writeAuditLog(
-        req.authUser!.uid,
-        req.authUser!.email,
-        'ewity.sync.manual',
-        `ewity_sync_logs/${result.logId}`,
-        { status: result.status, counts: result.counts }
-      );
-      res.json(result);
-    } catch (err) {
-      if (err instanceof EwityConfigError) {
-        return res.status(424).json({
-          error: err.message,
-          code: err.code,
-          missingVars: err.missingVars,
-        });
-      }
-      if (err instanceof Error && err.message.includes('already in progress')) {
-        return res.status(409).json({ error: err.message, code: 'SYNC_IN_PROGRESS' });
-      }
-      if (err instanceof EwityApiError) {
-        return res.status(err.status >= 400 && err.status < 600 ? err.status : 502).json({
-          error: err.message,
-          code: err.code,
-        });
-      }
-      const formatted = formatAdminFirestoreError(err);
-      res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
-    }
-  });
-
-  app.post('/api/admin/orders/:orderId/ewity-submit', requireAdmin, async (req: AuthenticatedRequest, res) => {
-    const orderId = String(req.params.orderId || '').trim();
-    if (!isValidId(orderId)) {
-      return res.status(400).json({ error: 'Invalid orderId format.' });
-    }
-    try {
-      const result = await submitOrderToEwity(orderId, req.authUser!.uid);
-      await writeAuditLog(
-        req.authUser!.uid,
-        req.authUser!.email,
-        'ewity.order.manual_submit',
-        `orders/${orderId}`,
-        { syncStatus: result.syncStatus, ewityOrderId: result.ewityOrderId }
-      );
-      if (result.syncStatus === 'not_configured') {
-        return res.status(424).json({
-          error: 'Ewity API credentials are not configured yet.',
-          code: 'EWITY_NOT_CONFIGURED',
-          result,
-        });
-      }
-      res.json(result);
-    } catch (err) {
-      if (err instanceof EwityConfigError) {
-        return res.status(424).json({
-          error: err.message,
-          code: err.code,
-          missingVars: err.missingVars,
-        });
-      }
-      const formatted = formatAdminFirestoreError(err);
-      res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
-    }
-  });
-
-  app.post('/api/admin/orders/:orderId/ewity-sync', requireAdmin, async (req: AuthenticatedRequest, res) => {
-    const orderId = String(req.params.orderId || '').trim();
-    if (!isValidId(orderId)) {
-      return res.status(400).json({ error: 'Invalid orderId format.' });
-    }
-    try {
-      const result = await syncOrderWithEwity(orderId, req.authUser!.uid);
-      await writeAuditLog(
-        req.authUser!.uid,
-        req.authUser!.email,
-        'ewity.order.manual_status_sync',
-        `orders/${orderId}`,
-        {
-          ewityStatus: result.ewityStatus,
-          websiteStatus: result.websiteStatus,
-          ewityBillId: result.ewityBillId || null,
-          ewityPaid: Boolean(result.ewityPaid),
-        }
-      );
-      res.json(result);
-    } catch (err) {
-      if (err instanceof EwityConfigError) {
-        return res.status(424).json({
-          error: err.message,
-          code: err.code,
-          missingVars: err.missingVars,
-        });
-      }
-      if (err instanceof EwityApiError) {
-        return res.status(err.status >= 400 && err.status < 600 ? err.status : 502).json({
-          error: err.message,
-          code: err.code,
-        });
-      }
-      const formatted = formatAdminFirestoreError(err);
-      res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
-    }
-  });
+  app.use(
+    '/api/admin',
+    createEwityAdminRouter({
+      writeAuditLogFn: writeAuditLog,
+      sendPaymentErrorFn: sendPaymentError,
+    })
+  );
 
   // =========================================================================
-  // 8. Ewity Webhooks & Connect Endpoint (Signature-Verified + Idempotent)
+  // 7b. Internal Service-to-Service API (ewity-sync owner/standalone only)
+  // Protected by Google-signed Cloud Run OIDC ID token + caller SA allowlist.
   // =========================================================================
+  if (!isEwityProxyMode()) {
+    app.use('/api/internal/ewity', createEwityInternalRouter());
+  }
+
+  // =========================================================================
+  // 8. Ewity Webhooks & Connect Endpoint (owned by ewity-sync)
+  // =========================================================================
+  const guardEwityPublicEndpoint = (res: express.Response, endpointPath: string): boolean => {
+    if (!isEwityProxyMode()) return false;
+    const syncUrl = getEwitySyncServiceUrl();
+    res.status(503).json({
+      error: `This Ewity endpoint is handled by the ewity-sync service${syncUrl ? ` (${syncUrl}${endpointPath})` : ''}.`,
+      code: 'EWITY_ENDPOINT_MOVED',
+    });
+    return true;
+  };
+
   app.post('/api/webhooks/ewity', async (req: AuthenticatedRequest, res) => {
+    if (guardEwityPublicEndpoint(res, '/api/webhooks/ewity')) return;
     const rawBody = req.rawBody;
     if (!rawBody) {
       return res.status(400).json({ error: 'Missing raw request body.' });
@@ -1077,6 +901,7 @@ async function startServer() {
   });
 
   app.get('/api/integrations/ewity/connect', (_req, res) => {
+    if (guardEwityPublicEndpoint(res, '/api/integrations/ewity/connect')) return;
     res.json({
       app: 'NalaLuxe Storefront',
       description: 'Connect your Ewity POS online location to synchronize products and receive web orders.',
@@ -1085,6 +910,7 @@ async function startServer() {
   });
 
   app.post('/api/integrations/ewity/connect', async (req: AuthenticatedRequest, res) => {
+    if (guardEwityPublicEndpoint(res, '/api/integrations/ewity/connect')) return;
     const rawBody = req.rawBody;
     if (!rawBody) {
       return res.status(400).json({ error: 'Missing raw request body.' });
@@ -1106,6 +932,7 @@ async function startServer() {
   // Ewity App UI URL (v1 native UI documents + action handler)
   // Official spec: https://ewity-api.readme.io/docs/app-ui
   app.get('/api/integrations/ewity/app-ui', async (req: AuthenticatedRequest, res) => {
+    if (guardEwityPublicEndpoint(res, '/api/integrations/ewity/app-ui')) return;
     const cfg = getEwityConfigStatus();
     if (!cfg.webhookConfigured) {
       return res.status(503).json({
@@ -1146,6 +973,7 @@ async function startServer() {
   });
 
   app.post('/api/integrations/ewity/app-ui', async (req: AuthenticatedRequest, res) => {
+    if (guardEwityPublicEndpoint(res, '/api/integrations/ewity/app-ui')) return;
     const cfg = getEwityConfigStatus();
     if (!cfg.webhookConfigured) {
       return res.status(503).json({
@@ -1364,21 +1192,6 @@ async function startServer() {
     }
   });
 
-  app.post('/api/admin/payments/:paymentId/settle-ewity', requireAdmin, async (req: AuthenticatedRequest, res) => {
-    const paymentId = String(req.params.paymentId || '').trim();
-    if (!isValidId(paymentId)) {
-      return res.status(400).json({ error: 'Valid paymentId is required.' });
-    }
-    try {
-      const allowRetryAfterManualReview = req.body?.confirmManualRetry === true;
-      const result = await recordPaymentInEwity(paymentId, req.authUser!.uid, {
-        allowRetryAfterManualReview,
-      });
-      res.json(result);
-    } catch (err) {
-      sendPaymentError(res, err);
-    }
-  });
 
   app.post('/api/admin/payments/:paymentId/refund', requireAdmin, async (req: AuthenticatedRequest, res) => {
     const paymentId = String(req.params.paymentId || '').trim();
@@ -1642,7 +1455,11 @@ async function startServer() {
 
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Server running on http://localhost:${PORT}`);
-    void startEwityScheduler();
+    if (isEwityProxyMode()) {
+      console.log('[EwityScheduler] Skipped on proxy service (owned by ewity-sync).');
+    } else {
+      void startEwityScheduler();
+    }
   });
 
   let isShuttingDown = false;
