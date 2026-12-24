@@ -7,6 +7,7 @@ import {
   EwityConfigError,
   EwityOrderApiResponse,
   extractEwityBillId,
+  extractEwityPaymentState,
   getEwityConfigStatus,
   isEwityOrderAcceptedOrProgressed,
 } from '../ewityClient.js';
@@ -36,6 +37,35 @@ const PROVIDERS: Record<PaymentProviderId, PaymentProvider> = {
 };
 
 const SETTLEMENT_LOCK_STALE_MS = 2 * 60 * 1000;
+export const DEFAULT_MAX_EWITY_SETTLEMENT_ATTEMPTS = 5;
+
+/**
+ * Returns the configurable maximum automatic retry count for payments in
+ * `awaiting_ewity_settlement`. Defaults to 5 (bounded between 1 and 50).
+ */
+export function getMaxEwitySettlementAttempts(rawValue?: string): number {
+  const raw = rawValue !== undefined ? rawValue : process.env.EWITY_MAX_SETTLEMENT_RETRIES;
+  if (raw === undefined || raw === null || raw.trim() === '') {
+    return DEFAULT_MAX_EWITY_SETTLEMENT_ATTEMPTS;
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 1) {
+    return DEFAULT_MAX_EWITY_SETTLEMENT_ATTEMPTS;
+  }
+  return Math.min(50, Math.floor(parsed));
+}
+
+export interface EwityPaymentDeps {
+  db?: typeof adminDb;
+  recordFn?: (ewityOrderId: string, payload: { amount: number; ref?: string }) => Promise<unknown>;
+  refreshOrderFn?: (ewityOrderId: string) => Promise<EwityOrderApiResponse>;
+  isEwityConfiguredFn?: () => boolean;
+  allowRetryAfterManualReview?: boolean;
+  maxSettlementAttempts?: number;
+  nowFn?: () => number;
+  recordReconciliationFn?: typeof recordPaymentReconciliation;
+  writeAuditLogFn?: typeof writePaymentAuditLog;
+}
 
 export function getPaymentProvider(providerId: PaymentProviderId): PaymentProvider {
   const provider = PROVIDERS[providerId];
@@ -349,26 +379,29 @@ export function isOrderEligibleForEwityPayment(orderData: Record<string, unknown
 export async function recordPaymentInEwity(
   paymentId: string,
   triggeredBy: string = 'system',
-  deps?: {
-    recordFn?: (ewityOrderId: string, payload: { amount: number; ref?: string }) => Promise<unknown>;
-    refreshOrderFn?: (ewityOrderId: string) => Promise<EwityOrderApiResponse>;
-    isEwityConfiguredFn?: () => boolean;
-  }
+  deps?: EwityPaymentDeps
 ): Promise<{
   settled: boolean;
   skipped?: boolean;
   ewitySettlementStatus: EwitySettlementStatus;
   reason?: string;
+  alreadyPaidInEwity?: boolean;
 }> {
-  const paymentRef = adminDb.collection('payments').doc(paymentId);
+  const db = deps?.db || adminDb;
+  const nowFn = deps?.nowFn || Date.now;
+  const maxAttempts = deps?.maxSettlementAttempts ?? getMaxEwitySettlementAttempts();
+  const paymentRef = db.collection('payments').doc(paymentId);
   const recordFn = deps?.recordFn || ewityClient.recordOrderPayment.bind(ewityClient);
   const refreshOrderFn =
     deps?.refreshOrderFn || (!deps?.recordFn ? ewityClient.getOrder.bind(ewityClient) : undefined);
   const isConfigured = deps?.isEwityConfiguredFn
     ? deps.isEwityConfiguredFn()
     : getEwityConfigStatus().configured;
+  const recordReconciliation = deps?.recordReconciliationFn || recordPaymentReconciliation;
+  const writeAudit = deps?.writeAuditLogFn || writePaymentAuditLog;
 
-  // Phase 0: Best-effort live refresh from Ewity POS when bill_id or acceptance is missing
+  // Phase 0: Best-effort live refresh from Ewity POS to inspect authoritative
+  // status, bill_id, and whether Ewity already reports this order as paid.
   if (isConfigured && refreshOrderFn) {
     try {
       const paySnap = await paymentRef.get();
@@ -377,8 +410,16 @@ export async function recordPaymentInEwity(
         const orderId = String(payData.orderId || '').trim();
         const alreadySettled =
           payData.ewityRecorded === true || payData.ewitySettlementStatus === 'settled';
-        if (orderId && !alreadySettled) {
-          const orderRef = adminDb.collection('orders').doc(orderId);
+        const lockStartedMs = Number(payData.ewitySettlementLockAtMs || 0);
+        const lockActive =
+          payData.ewitySettlementStatus === 'recording' &&
+          nowFn() - lockStartedMs < SETTLEMENT_LOCK_STALE_MS;
+        const blockedByManualReview =
+          payData.ewitySettlementStatus === 'needs_manual_review' &&
+          !deps?.allowRetryAfterManualReview;
+
+        if (orderId && !alreadySettled && !lockActive && !blockedByManualReview) {
+          const orderRef = db.collection('orders').doc(orderId);
           const orderSnap = await orderRef.get();
           if (orderSnap.exists) {
             const orderData = orderSnap.data() || {};
@@ -386,18 +427,22 @@ export async function recordPaymentInEwity(
             const existingBillId =
               String(orderData.ewityBillId || '').trim() || extractEwityBillId(orderData);
             const existingStatus = String(orderData.ewityStatus || '').trim();
-            if (
-              ewityOrderId &&
-              (!existingBillId || !isEwityOrderAcceptedOrProgressed(existingStatus))
-            ) {
+            if (ewityOrderId) {
               const liveRes = await refreshOrderFn(ewityOrderId);
               const liveData = ((liveRes?.data || liveRes) || {}) as Record<string, unknown>;
               const freshStatusRaw = liveData.status;
               const freshStatus =
-                freshStatusRaw !== undefined && freshStatusRaw !== null && String(freshStatusRaw).trim()
+                freshStatusRaw !== undefined &&
+                freshStatusRaw !== null &&
+                String(freshStatusRaw).trim()
                   ? String(freshStatusRaw).trim()
                   : existingStatus;
               const freshBillId = extractEwityBillId(liveData);
+              const paymentState = extractEwityPaymentState(
+                liveData,
+                Number(payData.amount || orderData.total || 0)
+              );
+
               const patch: Record<string, unknown> = {
                 ewityLastSyncedAt: FieldValue.serverTimestamp(),
               };
@@ -408,6 +453,32 @@ export async function recordPaymentInEwity(
                 patch.ewityBillId = freshBillId;
               }
               await orderRef.set(patch, { merge: true });
+
+              // Short-circuit: NEVER call non-idempotent POST /orders/{id}/payment
+              // if Ewity POS already reports the order as paid/settled.
+              if (paymentState.isPaid) {
+                await markOrderPaymentSettledFromEwity(
+                  {
+                    orderId,
+                    ewityOrderId,
+                    ewityBillId: freshBillId || existingBillId || null,
+                    ewityStatus: freshStatus || existingStatus || null,
+                    source: triggeredBy,
+                    paidAmount: paymentState.paidAmount,
+                  },
+                  { db, recordReconciliationFn: recordReconciliation }
+                );
+                console.log(
+                  `[PaymentService] Skipped Ewity payment submission for payment=${paymentId} (order=${orderId}): Ewity POS already reports it paid.`
+                );
+                return {
+                  settled: true,
+                  skipped: true,
+                  alreadyPaidInEwity: true,
+                  ewitySettlementStatus: 'settled',
+                  reason: 'Order is already marked paid in Ewity POS; skipped duplicate payment submission.',
+                };
+              }
             }
           }
         }
@@ -420,70 +491,190 @@ export async function recordPaymentInEwity(
     }
   }
 
-  // Phase 1: Atomically validate eligibility and acquire the non-idempotent recording lock
-  const lockOutcome = await adminDb.runTransaction(async (tx) => {
+  // Phase 1: Atomically validate eligibility, retry limits, and acquire the non-idempotent recording lock
+  const lockOutcome = await db.runTransaction(async (tx) => {
+    const now = nowFn();
     const paySnap = await tx.get(paymentRef);
     if (!paySnap.exists) {
       throw new PaymentValidationError('Payment record not found.', 'PAYMENT_NOT_FOUND', 404);
     }
     const payData = paySnap.data() || {};
     const orderId = String(payData.orderId || '');
-    const orderRef = adminDb.collection('orders').doc(orderId);
+    const orderRef = db.collection('orders').doc(orderId);
     const orderSnap = await tx.get(orderRef);
     if (!orderSnap.exists) {
       throw new PaymentValidationError('Linked order not found.', 'ORDER_NOT_FOUND', 404);
     }
     const orderData = orderSnap.data() || {};
+    const existingHistory = Array.isArray(payData.auditHistory) ? payData.auditHistory : [];
+    const currentAttempts = Number(payData.ewitySettlementAttempts || 0);
+    const currentSettlementStatus = String(payData.ewitySettlementStatus || 'pending');
+    const payStatus = String(payData.status || '');
 
-    if (payData.ewityRecorded === true || payData.ewitySettlementStatus === 'settled') {
-      return { action: 'skip' as const, status: 'settled' as EwitySettlementStatus, reason: 'Payment already recorded in Ewity.' };
+    if (payData.ewityRecorded === true || currentSettlementStatus === 'settled') {
+      return {
+        action: 'skip' as const,
+        status: 'settled' as EwitySettlementStatus,
+        reason: 'Payment already recorded in Ewity.',
+      };
     }
 
-    const payStatus = String(payData.status || '');
     const payableState =
       payStatus === 'successful' || payStatus === 'paid' || payStatus === 'awaiting_ewity_settlement';
     if (!payableState) {
       return {
         action: 'skip' as const,
-        status: (payData.ewitySettlementStatus as EwitySettlementStatus) || 'pending',
+        status: (currentSettlementStatus as EwitySettlementStatus) || 'pending',
         reason: `Payment status "${payStatus}" is not eligible for Ewity settlement.`,
+      };
+    }
+
+    // Refuse automatic retries on payments flagged for manual review to avoid duplicate charges
+    if (currentSettlementStatus === 'needs_manual_review' && !deps?.allowRetryAfterManualReview) {
+      return {
+        action: 'skip' as const,
+        status: 'needs_manual_review' as EwitySettlementStatus,
+        reason: 'Settlement requires manual review in Ewity POS before retrying.',
       };
     }
 
     // Check active recording lock to prevent duplicate non-idempotent POST /orders/{id}/payment calls
     const lockStartedMs = Number(payData.ewitySettlementLockAtMs || 0);
-    if (
-      payData.ewitySettlementStatus === 'recording' &&
-      Date.now() - lockStartedMs < SETTLEMENT_LOCK_STALE_MS
-    ) {
+    if (currentSettlementStatus === 'recording') {
+      if (now - lockStartedMs < SETTLEMENT_LOCK_STALE_MS) {
+        return {
+          action: 'skip' as const,
+          status: 'recording' as EwitySettlementStatus,
+          reason: 'Ewity settlement is already in progress.',
+        };
+      }
+      if (!deps?.allowRetryAfterManualReview) {
+        const staleReason =
+          'Previous Ewity payment submission lock expired with an unknown outcome. Verify in Ewity POS before retrying.';
+        const entry: PaymentAuditEntry = {
+          action: 'ewity.settlement.stale_lock_manual_review',
+          previousStatus: payStatus,
+          newStatus: 'awaiting_ewity_settlement',
+          actorUid: triggeredBy,
+          note: staleReason,
+          at: new Date(now).toISOString(),
+        };
+        tx.set(
+          paymentRef,
+          {
+            status: 'awaiting_ewity_settlement',
+            ewitySettlementStatus: 'needs_manual_review',
+            ewitySettlementError: staleReason,
+            ewitySettlementLockAtMs: null,
+            auditHistory: [...existingHistory.slice(-49), entry],
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+        tx.set(
+          orderRef,
+          {
+            paymentStatus: 'awaiting_ewity_settlement',
+            ewitySettlementStatus: 'needs_manual_review',
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        );
+        return {
+          action: 'manual_review' as const,
+          status: 'needs_manual_review' as EwitySettlementStatus,
+          reason: staleReason,
+          orderId,
+          orderNumber: String(payData.orderNumber || orderData.orderNumber || orderId),
+          provider: (payData.provider as PaymentProviderId) || 'cod',
+          amount: Number(payData.amount || 0),
+          currency: String(payData.currency || 'MVR'),
+          ewityOrderId: String(orderData.ewityOrderId || ''),
+          ewityBillId: String(orderData.ewityBillId || '').trim() || null,
+          providerRef: String(payData.providerReference || payData.orderNumber || paymentId),
+        };
+      }
+    }
+
+    // Enforce bounded retry limit for awaiting_ewity_settlement so orders never loop indefinitely
+    if (!deps?.allowRetryAfterManualReview && currentAttempts >= maxAttempts) {
+      const limitReason = `Reached maximum Ewity settlement retry limit (${currentAttempts}/${maxAttempts}). Moved to manual review.`;
+      const entry: PaymentAuditEntry = {
+        action: 'ewity.settlement.max_retries_reached',
+        previousStatus: payStatus,
+        newStatus: 'awaiting_ewity_settlement',
+        actorUid: triggeredBy,
+        note: limitReason,
+        metadata: { attempts: currentAttempts, maxAttempts },
+        at: new Date(now).toISOString(),
+      };
+      tx.set(
+        paymentRef,
+        {
+          status: 'awaiting_ewity_settlement',
+          ewitySettlementStatus: 'needs_manual_review',
+          ewitySettlementError: limitReason,
+          ewitySettlementLockAtMs: null,
+          auditHistory: [...existingHistory.slice(-49), entry],
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+      tx.set(
+        orderRef,
+        {
+          paymentStatus: 'awaiting_ewity_settlement',
+          ewitySettlementStatus: 'needs_manual_review',
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
       return {
-        action: 'skip' as const,
-        status: 'recording' as EwitySettlementStatus,
-        reason: 'Ewity settlement is already in progress.',
+        action: 'manual_review' as const,
+        status: 'needs_manual_review' as EwitySettlementStatus,
+        reason: limitReason,
+        orderId,
+        orderNumber: String(payData.orderNumber || orderData.orderNumber || orderId),
+        provider: (payData.provider as PaymentProviderId) || 'cod',
+        amount: Number(payData.amount || 0),
+        currency: String(payData.currency || 'MVR'),
+        ewityOrderId: String(orderData.ewityOrderId || ''),
+        ewityBillId: String(orderData.ewityBillId || '').trim() || null,
+        providerRef: String(payData.providerReference || payData.orderNumber || paymentId),
       };
     }
 
     const eligibility = isOrderEligibleForEwityPayment(orderData);
     if (!eligibility.eligible) {
-      const existingHistory = Array.isArray(payData.auditHistory) ? payData.auditHistory : [];
+      const nextAttempts = currentAttempts + 1;
+      const exhausted = !deps?.allowRetryAfterManualReview && nextAttempts >= maxAttempts;
+      const nextSettlementStatus: EwitySettlementStatus = exhausted
+        ? 'needs_manual_review'
+        : 'awaiting_ewity_settlement';
       const nextPayStatus: PaymentStatus =
         payStatus === 'successful' || payStatus === 'paid'
           ? 'awaiting_ewity_settlement'
           : (payStatus as PaymentStatus);
+      const noteText = exhausted
+        ? `${eligibility.reason || 'Awaiting Ewity order acceptance.'} Reached maximum settlement retries (${nextAttempts}/${maxAttempts}).`
+        : eligibility.reason || 'Awaiting Ewity order acceptance and bill generation.';
       const entry: PaymentAuditEntry = {
-        action: 'ewity.settlement.awaiting_bill',
+        action: exhausted ? 'ewity.settlement.max_retries_reached' : 'ewity.settlement.awaiting_bill',
         previousStatus: payStatus,
         newStatus: nextPayStatus,
         actorUid: triggeredBy,
-        note: eligibility.reason || 'Awaiting Ewity order acceptance and bill generation.',
-        at: new Date().toISOString(),
+        note: noteText,
+        metadata: { attempts: nextAttempts, maxAttempts },
+        at: new Date(now).toISOString(),
       };
       tx.set(
         paymentRef,
         {
           status: nextPayStatus,
-          ewitySettlementStatus: 'awaiting_ewity_settlement',
-          ewitySettlementError: eligibility.reason || null,
+          ewitySettlementStatus: nextSettlementStatus,
+          ewitySettlementAttempts: nextAttempts,
+          ewitySettlementError: noteText,
+          ewitySettlementLockAtMs: null,
           auditHistory: [...existingHistory.slice(-49), entry],
           updatedAt: FieldValue.serverTimestamp(),
         },
@@ -493,28 +684,42 @@ export async function recordPaymentInEwity(
         orderRef,
         {
           paymentStatus: nextPayStatus,
-          ewitySettlementStatus: 'awaiting_ewity_settlement',
+          ewitySettlementStatus: nextSettlementStatus,
           updatedAt: FieldValue.serverTimestamp(),
         },
         { merge: true }
       );
+      if (exhausted) {
+        return {
+          action: 'manual_review' as const,
+          status: 'needs_manual_review' as EwitySettlementStatus,
+          reason: noteText,
+          orderId,
+          orderNumber: String(payData.orderNumber || orderData.orderNumber || orderId),
+          provider: (payData.provider as PaymentProviderId) || 'cod',
+          amount: Number(payData.amount || 0),
+          currency: String(payData.currency || 'MVR'),
+          ewityOrderId: String(orderData.ewityOrderId || ''),
+          ewityBillId: String(orderData.ewityBillId || '').trim() || null,
+          providerRef: String(payData.providerReference || payData.orderNumber || paymentId),
+        };
+      }
       return {
         action: 'awaiting' as const,
         status: 'awaiting_ewity_settlement' as EwitySettlementStatus,
-        reason: eligibility.reason,
+        reason: noteText,
       };
     }
 
     if (!isConfigured) {
       const reason = 'Ewity API credentials are not configured yet; settlement deferred until connected.';
-      const existingHistory = Array.isArray(payData.auditHistory) ? payData.auditHistory : [];
       const entry: PaymentAuditEntry = {
         action: 'ewity.settlement.deferred_unconfigured',
         previousStatus: payStatus,
         newStatus: 'awaiting_ewity_settlement',
         actorUid: triggeredBy,
         note: reason,
-        at: new Date().toISOString(),
+        at: new Date(now).toISOString(),
       };
       tx.set(
         paymentRef,
@@ -544,13 +749,14 @@ export async function recordPaymentInEwity(
       };
     }
 
+    const nextAttempts = currentAttempts + 1;
     tx.set(
       paymentRef,
       {
         ewitySettlementStatus: 'recording',
-        ewitySettlementLockAtMs: Date.now(),
+        ewitySettlementLockAtMs: now,
         ewityBillId: String(orderData.ewityBillId || ''),
-        ewitySettlementAttempts: FieldValue.increment(1),
+        ewitySettlementAttempts: nextAttempts,
         updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
@@ -568,8 +774,9 @@ export async function recordPaymentInEwity(
       amount: Number(payData.amount || 0),
       currency: String(payData.currency || 'MVR'),
       providerRef: String(payData.providerReference || payData.orderNumber || paymentId),
-      existingHistory: Array.isArray(payData.auditHistory) ? payData.auditHistory : [],
       previousPayStatus: payStatus,
+      attempts: nextAttempts,
+      manualRetry: Boolean(deps?.allowRetryAfterManualReview && currentSettlementStatus === 'needs_manual_review'),
     };
   });
 
@@ -588,6 +795,31 @@ export async function recordPaymentInEwity(
       reason: lockOutcome.reason,
     };
   }
+  if (lockOutcome.action === 'manual_review') {
+    if (!deps?.db || deps?.recordReconciliationFn) {
+      await recordReconciliation({
+        orderId: lockOutcome.orderId,
+        orderNumber: lockOutcome.orderNumber,
+        paymentId,
+        provider: lockOutcome.provider,
+        type: 'ewity_settlement',
+        expectedAmount: lockOutcome.amount,
+        actualAmount: null,
+        currency: lockOutcome.currency,
+        status: 'review_required',
+        ewityOrderId: lockOutcome.ewityOrderId || null,
+        ewityBillId: lockOutcome.ewityBillId,
+        reference: lockOutcome.providerRef,
+        actorUid: triggeredBy,
+        note: lockOutcome.reason,
+      }).catch(() => {});
+    }
+    return {
+      settled: false,
+      ewitySettlementStatus: 'needs_manual_review',
+      reason: lockOutcome.reason,
+    };
+  }
 
   // Phase 2: Invoke documented non-idempotent POST /orders/{id}/payment outside transaction
   try {
@@ -596,136 +828,168 @@ export async function recordPaymentInEwity(
       ref: lockOutcome.providerRef,
     });
 
-    const settledEntry: PaymentAuditEntry = {
-      action: 'ewity.settlement.succeeded',
-      previousStatus: lockOutcome.previousPayStatus,
-      newStatus: 'successful',
-      actorUid: triggeredBy,
-      note: lockOutcome.ewityBillId
-        ? `Payment recorded in Ewity POS order ${lockOutcome.ewityOrderId} (bill ${lockOutcome.ewityBillId}).`
-        : `Payment recorded in Ewity POS order ${lockOutcome.ewityOrderId} (status: ${lockOutcome.ewityStatus || 'accepted'}).`,
-      metadata: {
+    await db.runTransaction(async (tx) => {
+      const latestPaySnap = await tx.get(paymentRef);
+      const latestPayData = latestPaySnap.exists ? latestPaySnap.data() || {} : {};
+      const latestHistory = Array.isArray(latestPayData.auditHistory)
+        ? latestPayData.auditHistory
+        : [];
+      const settledEntry: PaymentAuditEntry = {
+        action: 'ewity.settlement.succeeded',
+        previousStatus: lockOutcome.previousPayStatus,
+        newStatus: 'successful',
+        actorUid: triggeredBy,
+        note: lockOutcome.ewityBillId
+          ? `Payment recorded in Ewity POS order ${lockOutcome.ewityOrderId} (bill ${lockOutcome.ewityBillId}).`
+          : `Payment recorded in Ewity POS order ${lockOutcome.ewityOrderId} (status: ${lockOutcome.ewityStatus || 'accepted'}).`,
+        metadata: {
+          ewityOrderId: lockOutcome.ewityOrderId,
+          ewityBillId: lockOutcome.ewityBillId || null,
+          ewityStatus: lockOutcome.ewityStatus || null,
+          amount: lockOutcome.amount,
+          ref: lockOutcome.providerRef,
+          attempt: lockOutcome.attempts,
+          ...(lockOutcome.manualRetry ? { manualRetry: true } : {}),
+        },
+        at: new Date(nowFn()).toISOString(),
+      };
+      tx.set(
+        paymentRef,
+        {
+          status: 'successful',
+          ewityRecorded: true,
+          ewitySettlementStatus: 'settled',
+          ewityPaymentRef: lockOutcome.providerRef,
+          ewitySettlementError: null,
+          ewitySettlementLockAtMs: null,
+          ewitySettledAt: FieldValue.serverTimestamp(),
+          auditHistory: [...latestHistory.slice(-49), settledEntry],
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+      tx.set(
+        lockOutcome.orderRef,
+        {
+          paymentStatus: 'successful',
+          ewitySettlementStatus: 'settled',
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+    });
+
+    if (!deps?.db || deps?.writeAuditLogFn) {
+      await writeAudit(triggeredBy, null, 'ewity.payment.settled', `payments/${paymentId}`, {
+        orderId: lockOutcome.orderId,
         ewityOrderId: lockOutcome.ewityOrderId,
         ewityBillId: lockOutcome.ewityBillId || null,
-        ewityStatus: lockOutcome.ewityStatus || null,
-        amount: lockOutcome.amount,
-        ref: lockOutcome.providerRef,
-      },
-      at: new Date().toISOString(),
-    };
+      }).catch(() => {});
+    }
 
-    const batch = adminDb.batch();
-    batch.set(
-      paymentRef,
-      {
-        status: 'successful',
-        ewityRecorded: true,
-        ewitySettlementStatus: 'settled',
-        ewityPaymentRef: lockOutcome.providerRef,
-        ewitySettlementError: null,
-        ewitySettlementLockAtMs: null,
-        ewitySettledAt: FieldValue.serverTimestamp(),
-        auditHistory: [...lockOutcome.existingHistory.slice(-49), settledEntry],
-        updatedAt: FieldValue.serverTimestamp(),
-      },
-      { merge: true }
-    );
-    batch.set(
-      lockOutcome.orderRef,
-      {
-        paymentStatus: 'successful',
-        ewitySettlementStatus: 'settled',
-        updatedAt: FieldValue.serverTimestamp(),
-      },
-      { merge: true }
-    );
-    await batch.commit();
-
-    await writePaymentAuditLog(triggeredBy, null, 'ewity.payment.settled', `payments/${paymentId}`, {
-      orderId: lockOutcome.orderId,
-      ewityOrderId: lockOutcome.ewityOrderId,
-      ewityBillId: lockOutcome.ewityBillId || null,
-      amount: lockOutcome.amount,
-    });
-
-    await recordPaymentReconciliation({
-      orderId: lockOutcome.orderId,
-      orderNumber: lockOutcome.orderNumber,
-      paymentId,
-      provider: lockOutcome.provider,
-      type: 'ewity_settlement',
-      expectedAmount: lockOutcome.amount,
-      actualAmount: lockOutcome.amount,
-      currency: lockOutcome.currency,
-      status: 'matched',
-      ewityOrderId: lockOutcome.ewityOrderId,
-      ewityBillId: lockOutcome.ewityBillId || null,
-      reference: lockOutcome.providerRef,
-      actorUid: triggeredBy,
-      note: 'Payment recorded and confirmed in Ewity POS.',
-    });
+    if (!deps?.db || deps?.recordReconciliationFn) {
+      await recordReconciliation({
+        orderId: lockOutcome.orderId,
+        orderNumber: lockOutcome.orderNumber,
+        paymentId,
+        provider: lockOutcome.provider,
+        type: 'ewity_settlement',
+        expectedAmount: lockOutcome.amount,
+        actualAmount: lockOutcome.amount,
+        currency: lockOutcome.currency,
+        status: 'matched',
+        ewityOrderId: lockOutcome.ewityOrderId,
+        ewityBillId: lockOutcome.ewityBillId || null,
+        reference: lockOutcome.providerRef,
+        actorUid: triggeredBy,
+        note: 'Payment recorded and confirmed in Ewity POS.',
+      }).catch(() => {});
+    }
 
     return { settled: true, ewitySettlementStatus: 'settled' };
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);
-    // Ambiguous 5xx/timeout errors MUST NOT be blindly retried because POST /orders/{id}/payment is non-idempotent
+    // Ambiguous 5xx/408/timeout/network errors MUST NOT be blindly retried because POST /orders/{id}/payment is non-idempotent
     const isAmbiguous =
-      err instanceof EwityApiError ? err.status >= 500 || err.status === 504 : !(err instanceof EwityConfigError);
-    const nextSettlementStatus: EwitySettlementStatus = isAmbiguous
+      err instanceof EwityApiError
+        ? err.status >= 500 || err.status === 504 || err.status === 408
+        : !(err instanceof EwityConfigError);
+    const limitReached = !deps?.allowRetryAfterManualReview && lockOutcome.attempts >= maxAttempts;
+    const needsManualReview = isAmbiguous || limitReached;
+    const nextSettlementStatus: EwitySettlementStatus = needsManualReview
       ? 'needs_manual_review'
       : 'awaiting_ewity_settlement';
 
-    const failEntry: PaymentAuditEntry = {
-      action: isAmbiguous ? 'ewity.settlement.needs_manual_review' : 'ewity.settlement.failed',
-      previousStatus: lockOutcome.previousPayStatus,
-      newStatus: 'awaiting_ewity_settlement',
-      actorUid: triggeredBy,
-      note: isAmbiguous
-        ? `Ambiguous Ewity response (${errMsg}). Verify in Ewity POS before retrying to prevent duplicate payment.`
-        : `Ewity rejected payment recording: ${errMsg}`,
-      at: new Date().toISOString(),
-    };
+    const noteText = isAmbiguous
+      ? `Ambiguous Ewity response (${errMsg}). Verify in Ewity POS before retrying to prevent duplicate payment.`
+      : limitReached
+        ? `Ewity rejected payment recording (${errMsg}) and reached maximum retry limit (${lockOutcome.attempts}/${maxAttempts}).`
+        : `Ewity rejected payment recording: ${errMsg}`;
 
-    const batch = adminDb.batch();
-    batch.set(
-      paymentRef,
-      {
-        status: 'awaiting_ewity_settlement',
-        ewitySettlementStatus: nextSettlementStatus,
-        ewitySettlementError: errMsg,
-        ewitySettlementLockAtMs: null,
-        auditHistory: [...lockOutcome.existingHistory.slice(-49), failEntry],
-        updatedAt: FieldValue.serverTimestamp(),
-      },
-      { merge: true }
-    );
-    batch.set(
-      lockOutcome.orderRef,
-      {
-        paymentStatus: 'awaiting_ewity_settlement',
-        ewitySettlementStatus: nextSettlementStatus,
-        updatedAt: FieldValue.serverTimestamp(),
-      },
-      { merge: true }
-    );
-    await batch.commit();
-
-    await recordPaymentReconciliation({
-      orderId: lockOutcome.orderId,
-      orderNumber: lockOutcome.orderNumber,
-      paymentId,
-      provider: lockOutcome.provider,
-      type: 'ewity_settlement',
-      expectedAmount: lockOutcome.amount,
-      actualAmount: null,
-      currency: lockOutcome.currency,
-      status: isAmbiguous ? 'review_required' : 'failed',
-      ewityOrderId: lockOutcome.ewityOrderId,
-      ewityBillId: lockOutcome.ewityBillId || null,
-      reference: lockOutcome.providerRef,
-      actorUid: triggeredBy,
-      note: errMsg,
+    await db.runTransaction(async (tx) => {
+      const latestPaySnap = await tx.get(paymentRef);
+      const latestPayData = latestPaySnap.exists ? latestPaySnap.data() || {} : {};
+      // Never downgrade if another path (e.g. webhook) confirmed settlement concurrently
+      if (latestPayData.ewityRecorded === true || latestPayData.ewitySettlementStatus === 'settled') {
+        return;
+      }
+      const latestHistory = Array.isArray(latestPayData.auditHistory)
+        ? latestPayData.auditHistory
+        : [];
+      const failEntry: PaymentAuditEntry = {
+        action: isAmbiguous
+          ? 'ewity.settlement.needs_manual_review'
+          : limitReached
+            ? 'ewity.settlement.max_retries_reached'
+            : 'ewity.settlement.failed',
+        previousStatus: lockOutcome.previousPayStatus,
+        newStatus: 'awaiting_ewity_settlement',
+        actorUid: triggeredBy,
+        note: noteText,
+        metadata: { attempts: lockOutcome.attempts, maxAttempts },
+        at: new Date(nowFn()).toISOString(),
+      };
+      tx.set(
+        paymentRef,
+        {
+          status: 'awaiting_ewity_settlement',
+          ewitySettlementStatus: nextSettlementStatus,
+          ewitySettlementError: errMsg,
+          ewitySettlementLockAtMs: null,
+          auditHistory: [...latestHistory.slice(-49), failEntry],
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+      tx.set(
+        lockOutcome.orderRef,
+        {
+          paymentStatus: 'awaiting_ewity_settlement',
+          ewitySettlementStatus: nextSettlementStatus,
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
     });
+
+    if (!deps?.db || deps?.recordReconciliationFn) {
+      await recordReconciliation({
+        orderId: lockOutcome.orderId,
+        orderNumber: lockOutcome.orderNumber,
+        paymentId,
+        provider: lockOutcome.provider,
+        type: 'ewity_settlement',
+        expectedAmount: lockOutcome.amount,
+        actualAmount: null,
+        currency: lockOutcome.currency,
+        status: needsManualReview ? 'review_required' : 'failed',
+        ewityOrderId: lockOutcome.ewityOrderId,
+        ewityBillId: lockOutcome.ewityBillId || null,
+        reference: lockOutcome.providerRef,
+        actorUid: triggeredBy,
+        note: noteText,
+      }).catch(() => {});
+    }
 
     return {
       settled: false,
@@ -1058,23 +1322,31 @@ export async function handleOrderCancelledPayment(
  * already reports the order as paid/settled. Never creates duplicate payment records
  * and never calls non-idempotent POST /orders/{id}/payment.
  */
-export async function markOrderPaymentSettledFromEwity(params: {
-  orderId: string;
-  ewityOrderId: string;
-  ewityBillId?: string | null;
-  ewityStatus?: string | null;
-  source: string;
-  paidAmount?: number | null;
-}): Promise<{ updated: boolean; skipped?: boolean; paymentId?: string }> {
-  const orderRef = adminDb.collection('orders').doc(params.orderId);
-  const outcome = await adminDb.runTransaction(async (tx) => {
+export async function markOrderPaymentSettledFromEwity(
+  params: {
+    orderId: string;
+    ewityOrderId: string;
+    ewityBillId?: string | null;
+    ewityStatus?: string | null;
+    source: string;
+    paidAmount?: number | null;
+  },
+  deps?: {
+    db?: typeof adminDb;
+    recordReconciliationFn?: typeof recordPaymentReconciliation;
+  }
+): Promise<{ updated: boolean; skipped?: boolean; paymentId?: string }> {
+  const db = deps?.db || adminDb;
+  const recordReconciliation = deps?.recordReconciliationFn || recordPaymentReconciliation;
+  const orderRef = db.collection('orders').doc(params.orderId);
+  const outcome = await db.runTransaction(async (tx) => {
     const orderSnap = await tx.get(orderRef);
     if (!orderSnap.exists) {
       return { updated: false as const, skipped: true };
     }
     const orderData = orderSnap.data() || {};
     const paymentId = String(orderData.paymentId || `pay_${params.orderId}`).trim();
-    const paymentRef = adminDb.collection('payments').doc(paymentId);
+    const paymentRef = db.collection('payments').doc(paymentId);
     const paySnap = await tx.get(paymentRef);
 
     const billId = params.ewityBillId ? String(params.ewityBillId).trim() : null;
@@ -1150,8 +1422,13 @@ export async function markOrderPaymentSettledFromEwity(params: {
     };
   });
 
-  if (outcome.updated && 'orderNumber' in outcome && outcome.orderNumber) {
-    await recordPaymentReconciliation({
+  if (
+    outcome.updated &&
+    'orderNumber' in outcome &&
+    outcome.orderNumber &&
+    (!deps?.db || deps?.recordReconciliationFn)
+  ) {
+    await recordReconciliation({
       orderId: params.orderId,
       orderNumber: outcome.orderNumber,
       paymentId: outcome.paymentId!,
@@ -1166,7 +1443,7 @@ export async function markOrderPaymentSettledFromEwity(params: {
       reference: outcome.reference,
       actorUid: params.source,
       note: 'Settlement synced from authoritative Ewity POS order state (already marked paid).',
-    });
+    }).catch(() => {});
   }
 
   return {
@@ -1180,20 +1457,25 @@ export async function markOrderPaymentSettledFromEwity(params: {
  * Retries Ewity settlement for verified/collected payments waiting on Ewity order acceptance/billing.
  */
 export async function reconcileAwaitingEwityPayments(
-  specificOrderId?: string
-): Promise<{ checked: number; settled: number }> {
-  if (!getEwityConfigStatus().configured) {
-    return { checked: 0, settled: 0 };
+  specificOrderId?: string,
+  deps?: EwityPaymentDeps
+): Promise<{ checked: number; settled: number; manualReview: number }> {
+  const isConfigured = deps?.isEwityConfiguredFn
+    ? deps.isEwityConfiguredFn()
+    : getEwityConfigStatus().configured;
+  if (!isConfigured) {
+    return { checked: 0, settled: 0, manualReview: 0 };
   }
 
+  const db = deps?.db || adminDb;
   const snap = specificOrderId
-    ? await adminDb
+    ? await db
         .collection('payments')
         .where('orderId', '==', specificOrderId)
         .where('ewitySettlementStatus', '==', 'awaiting_ewity_settlement')
         .limit(5)
         .get()
-    : await adminDb
+    : await db
         .collection('payments')
         .where('ewitySettlementStatus', '==', 'awaiting_ewity_settlement')
         .limit(20)
@@ -1201,13 +1483,15 @@ export async function reconcileAwaitingEwityPayments(
 
   let checked = 0;
   let settled = 0;
+  let manualReview = 0;
   for (const doc of snap.docs) {
     checked += 1;
-    const res = await recordPaymentInEwity(doc.id, 'ewity_reconciler');
+    const res = await recordPaymentInEwity(doc.id, 'ewity_reconciler', deps);
     if (res.settled) settled += 1;
+    if (res.ewitySettlementStatus === 'needs_manual_review') manualReview += 1;
   }
 
-  return { checked, settled };
+  return { checked, settled, manualReview };
 }
 
 export async function initiateOrderPaymentForUser(params: {

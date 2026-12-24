@@ -40,8 +40,25 @@ export function buildConstraintDocId(
   return `${scope}__${digest.slice(0, 40)}`;
 }
 
-export function getConstraintRef(scope: UniqueConstraintScope, rawValue: string) {
-  return adminDb
+export interface UniqueConstraintDbLike {
+  collection(name: string): {
+    doc(id: string): {
+      path?: string;
+      delete?: () => Promise<unknown>;
+    };
+  };
+  runTransaction<T>(fn: (tx: {
+    get(ref: unknown): Promise<{ exists: boolean; data(): Record<string, unknown> | undefined }>;
+    set(ref: unknown, data: Record<string, unknown>, options?: { merge?: boolean }): unknown;
+  }) => Promise<T>): Promise<T>;
+}
+
+export function getConstraintRef(
+  scope: UniqueConstraintScope,
+  rawValue: string,
+  db: UniqueConstraintDbLike = adminDb as unknown as UniqueConstraintDbLike
+) {
+  return db
     .collection('unique_constraints')
     .doc(buildConstraintDocId(scope, rawValue));
 }
@@ -57,10 +74,11 @@ export function getConstraintRef(scope: UniqueConstraintScope, rawValue: string)
 export async function readUniqueConstraintInTx(
   tx: Transaction,
   scope: UniqueConstraintScope,
-  rawValue: string
+  rawValue: string,
+  db?: UniqueConstraintDbLike
 ): Promise<{ exists: boolean; targetCollection: string | null; targetId: string | null }> {
-  const ref = getConstraintRef(scope, rawValue);
-  const snap = await tx.get(ref);
+  const ref = getConstraintRef(scope, rawValue, db);
+  const snap = await tx.get(ref as FirebaseFirestore.DocumentReference);
   if (!snap.exists) {
     return { exists: false, targetCollection: null, targetId: null };
   }
@@ -79,10 +97,11 @@ export function writeUniqueConstraintInTx(
     value: string;
     targetCollection: string;
     targetId: string;
-  }
+  },
+  db?: UniqueConstraintDbLike
 ) {
-  const ref = getConstraintRef(params.scope, params.value);
-  tx.set(ref, {
+  const ref = getConstraintRef(params.scope, params.value, db);
+  tx.set(ref as FirebaseFirestore.DocumentReference, {
     scope: params.scope,
     value: params.value.trim(),
     targetCollection: params.targetCollection,
@@ -102,14 +121,21 @@ export async function claimOrGetUniqueConstraint(params: {
   targetCollection: string;
   targetId: string;
   allowExistingConflict?: boolean;
+  db?: UniqueConstraintDbLike;
 }): Promise<{ claimed: boolean; targetId: string; existingTargetId: string | null }> {
   const cleanVal = params.value.trim();
   if (!cleanVal) {
     throw new Error(`Cannot register empty unique constraint for scope ${params.scope}.`);
   }
+  const db = params.db || (adminDb as unknown as UniqueConstraintDbLike);
 
-  return adminDb.runTransaction(async (tx) => {
-    const existing = await readUniqueConstraintInTx(tx, params.scope, cleanVal);
+  return db.runTransaction(async (tx) => {
+    const existing = await readUniqueConstraintInTx(
+      tx as unknown as Transaction,
+      params.scope,
+      cleanVal,
+      db
+    );
     if (existing.exists && existing.targetId) {
       if (existing.targetId === params.targetId) {
         return { claimed: true, targetId: params.targetId, existingTargetId: existing.targetId };
@@ -120,20 +146,28 @@ export async function claimOrGetUniqueConstraint(params: {
       throw new UniqueConstraintError(params.scope, cleanVal, existing.targetId);
     }
 
-    writeUniqueConstraintInTx(tx, {
-      scope: params.scope,
-      value: cleanVal,
-      targetCollection: params.targetCollection,
-      targetId: params.targetId,
-    });
+    writeUniqueConstraintInTx(
+      tx as unknown as Transaction,
+      {
+        scope: params.scope,
+        value: cleanVal,
+        targetCollection: params.targetCollection,
+        targetId: params.targetId,
+      },
+      db
+    );
     return { claimed: true, targetId: params.targetId, existingTargetId: null };
   });
 }
 
 export async function releaseUniqueConstraint(
   scope: UniqueConstraintScope,
-  rawValue: string
+  rawValue: string,
+  db?: UniqueConstraintDbLike
 ): Promise<void> {
   if (!rawValue || !rawValue.trim()) return;
-  await getConstraintRef(scope, rawValue).delete().catch(() => {});
+  const ref = getConstraintRef(scope, rawValue, db);
+  if (typeof ref.delete === 'function') {
+    await ref.delete().catch(() => {});
+  }
 }

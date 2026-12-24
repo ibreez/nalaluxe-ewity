@@ -190,7 +190,11 @@ export async function getAdminOverview(rawDays: unknown) {
     if (d.fulfilmentType === 'pickup') fulfilmentCounts.pickup += 1;
     else fulfilmentCounts.delivery += 1;
 
-    if (d.ewitySyncStatus === 'failed' || d.ewitySyncStatus === 'pending_retry') {
+    if (
+      d.ewitySyncStatus === 'failed' ||
+      d.ewitySyncStatus === 'pending_retry' ||
+      d.ewitySyncStatus === 'needs_manual_review'
+    ) {
       ewityFailedOrders += 1;
     } else if (d.ewitySyncStatus === 'synced') {
       ewitySyncedOrders += 1;

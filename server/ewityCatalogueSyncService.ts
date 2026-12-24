@@ -10,11 +10,15 @@ import { slugify } from './validation.js';
 import {
   claimOrGetUniqueConstraint,
   releaseUniqueConstraint,
+  UniqueConstraintDbLike,
 } from './db/uniqueConstraints.js';
 import {
   acquireDistributedLease,
   buildLeaseOwnerId,
+  LeaseLostError,
   releaseDistributedLease,
+  renewDistributedLease,
+  startLeaseHeartbeat,
 } from './db/distributedLease.js';
 
 export type SyncType = 'full' | 'incremental' | 'webhook' | 'manual';
@@ -43,10 +47,257 @@ const LOCK_DOC_PATH = 'integration_locks/ewity_catalogue_sync';
 const STATUS_DOC_PATH = 'settings/ewity_status';
 const CONFIG_DOC_PATH = 'settings/ewity_config';
 const SYNC_LOGS_COLLECTION = 'ewity_sync_logs';
-const LOCK_LEASE_MS = 2 * 60 * 1000; // 2 minutes (syncs complete in ~2–5s)
+const LOCK_LEASE_MS = 2 * 60 * 1000; // 2 minutes base lease, renewed via heartbeat
+const DEFAULT_MAX_DEACTIVATION_RATIO = 0.5;
 
 // Local in-memory guard to avoid redundant Firestore lock writes within the same process
 let inProcessSyncRunning = false;
+
+/**
+ * Returns the configurable maximum fraction (0 < ratio <= 1) of active Ewity-synced
+ * products that a single full catalogue sync may deactivate. Defaults to 0.5 (50%).
+ */
+export function getMaxDeactivationRatio(): number {
+  const raw = process.env.EWITY_MAX_DEACTIVATION_RATIO;
+  if (raw === undefined || raw === null || raw.trim() === '') {
+    return DEFAULT_MAX_DEACTIVATION_RATIO;
+  }
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0 || parsed > 1) {
+    return DEFAULT_MAX_DEACTIVATION_RATIO;
+  }
+  return parsed;
+}
+
+export interface CataloguePageValidation {
+  malformed: boolean;
+  empty: boolean;
+  lastPage: number;
+  hasExplicitPagination: boolean;
+  paginationComplete: boolean;
+  reason?: string;
+}
+
+/**
+ * Validates a single page returned by Ewity's catalogue endpoint and determines
+ * whether pagination metadata unambiguously proves the full catalogue was retrieved.
+ */
+export function validateCataloguePageResponse(
+  pageRes: unknown,
+  currentPage: number,
+  pageSize: number = 100,
+  totalFetchedSoFar: number = 0
+): CataloguePageValidation {
+  if (!pageRes || typeof pageRes !== 'object' || Array.isArray(pageRes)) {
+    return {
+      malformed: true,
+      empty: true,
+      lastPage: currentPage,
+      hasExplicitPagination: false,
+      paginationComplete: false,
+      reason: 'Malformed catalogue response: expected an object payload.',
+    };
+  }
+
+  const record = pageRes as Record<string, unknown>;
+  if (!Array.isArray(record.data)) {
+    return {
+      malformed: true,
+      empty: true,
+      lastPage: currentPage,
+      hasExplicitPagination: false,
+      paginationComplete: false,
+      reason: 'Malformed catalogue response: missing data array.',
+    };
+  }
+
+  const items = record.data;
+  if (items.length === 0) {
+    return {
+      malformed: false,
+      empty: true,
+      lastPage: currentPage,
+      hasExplicitPagination: Boolean(record.pagination && typeof record.pagination === 'object'),
+      paginationComplete: false,
+      reason:
+        currentPage === 1
+          ? 'Empty catalogue response received; skipping product deactivation for safety.'
+          : 'Unexpected empty catalogue page mid-pagination; skipping product deactivation for safety.',
+    };
+  }
+
+  const paginationRaw = record.pagination;
+  if (!paginationRaw || typeof paginationRaw !== 'object' || Array.isArray(paginationRaw)) {
+    return {
+      malformed: false,
+      empty: false,
+      lastPage: currentPage,
+      hasExplicitPagination: false,
+      paginationComplete: false,
+      reason:
+        items.length >= pageSize
+          ? `Missing pagination metadata on full page (${items.length} items); catalogue may be truncated. Skipping product deactivation.`
+          : 'Missing pagination metadata; skipping product deactivation for safety.',
+    };
+  }
+
+  const pagination = paginationRaw as Record<string, unknown>;
+  const rawLastPage =
+    pagination.lastPage ??
+    pagination.last_page ??
+    pagination.totalPages ??
+    pagination.total_pages;
+  const rawTotal = pagination.total ?? pagination.totalCount ?? pagination.total_items;
+  const hasMoreFlag = pagination.hasMore ?? pagination.has_more;
+  const nextPageUrl = pagination.nextPage ?? pagination.next_page ?? pagination.next_page_url;
+  const hasNextLink =
+    nextPageUrl !== undefined &&
+    nextPageUrl !== null &&
+    String(nextPageUrl).trim() !== '' &&
+    String(nextPageUrl).trim().toLowerCase() !== 'null';
+
+  if (typeof rawLastPage === 'number' && Number.isFinite(rawLastPage) && rawLastPage >= 1) {
+    const resolvedLastPage = Math.floor(rawLastPage);
+    if (resolvedLastPage < currentPage) {
+      return {
+        malformed: false,
+        empty: false,
+        lastPage: currentPage,
+        hasExplicitPagination: true,
+        paginationComplete: false,
+        reason: `Ambiguous pagination metadata: lastPage (${resolvedLastPage}) < currentPage (${currentPage}). Skipping product deactivation.`,
+      };
+    }
+    if (currentPage === resolvedLastPage && (hasMoreFlag === true || hasNextLink)) {
+      return {
+        malformed: false,
+        empty: false,
+        lastPage: resolvedLastPage,
+        hasExplicitPagination: true,
+        paginationComplete: false,
+        reason: 'Ambiguous pagination metadata: last page reports more pages available. Skipping product deactivation.',
+      };
+    }
+    if (
+      currentPage === resolvedLastPage &&
+      typeof rawTotal === 'number' &&
+      Number.isFinite(rawTotal) &&
+      totalFetchedSoFar + items.length < rawTotal
+    ) {
+      return {
+        malformed: false,
+        empty: false,
+        lastPage: resolvedLastPage,
+        hasExplicitPagination: true,
+        paginationComplete: false,
+        reason: `Partial catalogue response: fetched ${totalFetchedSoFar + items.length} of ${rawTotal} reported items. Skipping product deactivation.`,
+      };
+    }
+    return {
+      malformed: false,
+      empty: false,
+      lastPage: resolvedLastPage,
+      hasExplicitPagination: true,
+      paginationComplete: currentPage >= resolvedLastPage && hasMoreFlag !== true && !hasNextLink,
+    };
+  }
+
+  if (hasMoreFlag === false && !hasNextLink) {
+    if (
+      typeof rawTotal === 'number' &&
+      Number.isFinite(rawTotal) &&
+      totalFetchedSoFar + items.length < rawTotal
+    ) {
+      return {
+        malformed: false,
+        empty: false,
+        lastPage: currentPage,
+        hasExplicitPagination: true,
+        paginationComplete: false,
+        reason: `Partial catalogue response: fetched ${totalFetchedSoFar + items.length} of ${rawTotal} reported items. Skipping product deactivation.`,
+      };
+    }
+    return {
+      malformed: false,
+      empty: false,
+      lastPage: currentPage,
+      hasExplicitPagination: true,
+      paginationComplete: true,
+    };
+  }
+
+  if (typeof rawTotal === 'number' && Number.isFinite(rawTotal) && rawTotal >= 0) {
+    const isComplete = totalFetchedSoFar + items.length >= rawTotal && hasMoreFlag !== true && !hasNextLink;
+    return {
+      malformed: false,
+      empty: false,
+      lastPage: isComplete ? currentPage : currentPage + 1,
+      hasExplicitPagination: true,
+      paginationComplete: isComplete,
+      ...(isComplete
+        ? {}
+        : {
+            reason: `Ambiguous pagination metadata: fetched ${totalFetchedSoFar + items.length} of ${rawTotal} with no lastPage. Skipping product deactivation.`,
+          }),
+    };
+  }
+
+  return {
+    malformed: false,
+    empty: false,
+    lastPage: currentPage,
+    hasExplicitPagination: true,
+    paginationComplete: false,
+    reason: 'Ambiguous pagination metadata: missing valid lastPage/totalPages/hasMore. Skipping product deactivation.',
+  };
+}
+
+function mergePreservedVariantPrices(
+  incomingVariants: Array<Record<string, unknown>>,
+  existingVariantsRaw: unknown
+): Array<Record<string, unknown>> {
+  if (!Array.isArray(existingVariantsRaw) || existingVariantsRaw.length === 0) {
+    return incomingVariants;
+  }
+  const existingPriceById = new Map<string, number>();
+  for (const v of existingVariantsRaw) {
+    if (!v || typeof v !== 'object') continue;
+    const rec = v as Record<string, unknown>;
+    const key = toStringOrNull(rec.ewityVariantId ?? rec.id);
+    const price = toFiniteNumber(rec.price, 0);
+    if (key && price > 0) {
+      existingPriceById.set(key, price);
+    }
+  }
+  return incomingVariants.map((v) => {
+    const incomingPrice = toFiniteNumber(v.price, 0);
+    if (incomingPrice > 0) return v;
+    const key = toStringOrNull(v.ewityVariantId ?? v.id);
+    if (key && existingPriceById.has(key)) {
+      return { ...v, price: existingPriceById.get(key)! };
+    }
+    return v;
+  });
+}
+
+function resolveSafeProductPrice(
+  incomingPrice: number,
+  existingPriceRaw: unknown,
+  ewityProductId: string,
+  errors?: string[]
+): number {
+  if (incomingPrice > 0) return incomingPrice;
+  const existingPrice = toFiniteNumber(existingPriceRaw, 0);
+  if (existingPrice > 0) {
+    if (errors && errors.length < 50) {
+      errors.push(
+        `Product ${ewityProductId} returned missing/zero price; preserved existing price ${existingPrice}.`
+      );
+    }
+    return existingPrice;
+  }
+  return incomingPrice;
+}
 
 function toFiniteNumber(value: unknown, fallback = 0): number {
   if (typeof value === 'number' && Number.isFinite(value)) return value;
@@ -227,12 +478,18 @@ function normalizeVariant(
   };
 }
 
-async function acquireLock(ownerId: string): Promise<boolean> {
+async function acquireLock(
+  ownerId: string,
+  deps?: {
+    acquireFn?: (docPath: string, ownerId: string, leaseMs: number) => Promise<{ acquired: boolean }>;
+  }
+): Promise<boolean> {
   if (inProcessSyncRunning) return false;
   inProcessSyncRunning = true;
 
   try {
-    const res = await acquireDistributedLease(LOCK_DOC_PATH, ownerId, LOCK_LEASE_MS);
+    const acquireFn = deps?.acquireFn || acquireDistributedLease;
+    const res = await acquireFn(LOCK_DOC_PATH, ownerId, LOCK_LEASE_MS);
     if (!res.acquired) {
       inProcessSyncRunning = false;
     }
@@ -243,10 +500,16 @@ async function acquireLock(ownerId: string): Promise<boolean> {
   }
 }
 
-async function releaseLock(ownerId: string) {
+async function releaseLock(
+  ownerId: string,
+  deps?: {
+    releaseFn?: (docPath: string, ownerId: string) => Promise<boolean>;
+  }
+) {
   inProcessSyncRunning = false;
   try {
-    await releaseDistributedLease(LOCK_DOC_PATH, ownerId);
+    const releaseFn = deps?.releaseFn || releaseDistributedLease;
+    await releaseFn(LOCK_DOC_PATH, ownerId);
   } catch (err) {
     console.warn('[EwitySync] Failed to release lock:', err);
   }
@@ -266,13 +529,29 @@ export async function getEffectiveOnlineLocationId(): Promise<string> {
   return envCfg.onlineLocationId;
 }
 
-async function ensureCategory(
+/**
+ * Builds a deterministic, Ewity-scoped category identity key used when
+ * `ewityCategoryId` is absent. Scoped strictly by `locationId`, optional
+ * parent category identifier, and exact whitespace-collapsed lowercase name so:
+ * - Repeated/concurrent syncs for the same category converge on one record.
+ * - Similar names (e.g. "Serums" vs "Serum Sets") remain separate.
+ * - Categories from different locations or parents remain separate.
+ * - Manual storefront categories are never matched.
+ */
+export function buildEwityCategoryIdentity(
   rawProduct: Record<string, unknown>,
-  locationId: string,
-  cache: Map<string, string>,
-  counts: SyncCounts
-): Promise<string> {
-  const catObj = rawProduct.category as Record<string, unknown> | undefined;
+  locationId: string
+): {
+  ewityCategoryId: string | null;
+  categoryName: string | null;
+  parentCategoryKey: string;
+  stableKey: string | null;
+  constraintValue: string | null;
+} {
+  const catObj =
+    rawProduct.category && typeof rawProduct.category === 'object'
+      ? (rawProduct.category as Record<string, unknown>)
+      : undefined;
   const ewityCategoryId = toStringOrNull(
     rawProduct.category_id ?? catObj?.id
   );
@@ -283,21 +562,70 @@ async function ensureCategory(
       catObj?.category_name ??
       catObj?.display_name
   );
+  const rawParent = toStringOrNull(
+    catObj?.parent_id ??
+      catObj?.parentId ??
+      rawProduct.parent_category_id ??
+      rawProduct.parentCategoryId
+  );
+  const parentCategoryKey = rawParent ? rawParent.toLowerCase() : 'root';
+  const normalizedLocation = locationId.trim().toLowerCase() || 'default';
 
-  if (!ewityCategoryId && !categoryName) {
+  if (ewityCategoryId) {
+    return {
+      ewityCategoryId,
+      categoryName,
+      parentCategoryKey,
+      stableKey: null,
+      constraintValue: ewityCategoryId,
+    };
+  }
+
+  if (!categoryName) {
+    return {
+      ewityCategoryId: null,
+      categoryName: null,
+      parentCategoryKey,
+      stableKey: null,
+      constraintValue: null,
+    };
+  }
+
+  const normalizedName = categoryName.replace(/\s+/g, ' ').trim().toLowerCase();
+  const stableKey = `${normalizedLocation}|${parentCategoryKey}|${normalizedName}`;
+  return {
+    ewityCategoryId: null,
+    categoryName,
+    parentCategoryKey,
+    stableKey,
+    constraintValue: `lockey:${stableKey}`,
+  };
+}
+
+export async function ensureCategory(
+  rawProduct: Record<string, unknown>,
+  locationId: string,
+  cache: Map<string, string>,
+  counts: SyncCounts,
+  options?: { db?: typeof adminDb }
+): Promise<string> {
+  const db = options?.db || adminDb;
+  const constraintDb = db as unknown as UniqueConstraintDbLike;
+  const { ewityCategoryId, categoryName, stableKey, constraintValue } =
+    buildEwityCategoryIdentity(rawProduct, locationId);
+
+  if (!ewityCategoryId && !stableKey) {
     return 'uncategorized';
   }
 
-  const cacheKey = ewityCategoryId
-    ? `id:${ewityCategoryId}`
-    : `name:${categoryName!.toLowerCase()}`;
+  const cacheKey = ewityCategoryId ? `id:${ewityCategoryId}` : `key:${stableKey!}`;
   if (cache.has(cacheKey)) {
     return cache.get(cacheKey)!;
   }
 
-  // Prefer stable ID mapping over name matching
+  // Prefer stable Ewity category ID mapping
   if (ewityCategoryId) {
-    const byEwityId = await adminDb
+    const byEwityId = await db
       .collection('categories')
       .where('ewityCategoryId', '==', ewityCategoryId)
       .limit(1)
@@ -324,27 +652,41 @@ async function ensureCategory(
       cache.set(cacheKey, existingDoc.id);
       return existingDoc.id;
     }
+  } else if (stableKey) {
+    // Match strictly by deterministic Ewity-scoped key (never manual categories or weak names)
+    const byKey = await db
+      .collection('categories')
+      .where('ewityCategoryKey', '==', stableKey)
+      .limit(1)
+      .get();
+
+    if (!byKey.empty) {
+      const existingDoc = byKey.docs[0];
+      cache.set(cacheKey, existingDoc.id);
+      return existingDoc.id;
+    }
   }
 
-  // Create new category if none matched by Ewity ID (register unique constraint first when ID exists)
+  // Create new category atomically guarded by unique_constraints
   const nameToUse = categoryName || `Category ${ewityCategoryId}`;
   const slug = slugify(nameToUse) || `category-${ewityCategoryId || Date.now()}`;
-  const ref = adminDb.collection('categories').doc();
+  const ref = db.collection('categories').doc();
 
-  if (ewityCategoryId) {
+  if (constraintValue) {
     const claim = await claimOrGetUniqueConstraint({
       scope: 'ewity_category',
-      value: ewityCategoryId,
+      value: constraintValue,
       targetCollection: 'categories',
       targetId: ref.id,
       allowExistingConflict: true,
+      db: constraintDb,
     });
     if (!claim.claimed && claim.existingTargetId) {
-      const targetRef = adminDb.collection('categories').doc(claim.existingTargetId);
+      const targetRef = db.collection('categories').doc(claim.existingTargetId);
       const targetSnap = await targetRef.get();
       if (targetSnap.exists) {
         const existingCat = targetSnap.data() || {};
-        if (categoryName && existingCat.name !== categoryName) {
+        if (ewityCategoryId && categoryName && existingCat.name !== categoryName) {
           const updateCat: Record<string, unknown> = {
             name: categoryName,
             ewityCategoryId,
@@ -360,7 +702,7 @@ async function ensureCategory(
             updateCat.slug = slugify(categoryName) || existingCat.slug;
           }
           await targetRef.set(updateCat, { merge: true });
-        } else if (!existingCat.ewityCategoryId) {
+        } else if (ewityCategoryId && !existingCat.ewityCategoryId) {
           await targetRef.set(
             {
               ewityCategoryId,
@@ -377,14 +719,19 @@ async function ensureCategory(
       }
 
       // Stale unique_constraints entry pointing to a deleted category doc — heal and re-claim
-      await releaseUniqueConstraint('ewity_category', ewityCategoryId);
-      await claimOrGetUniqueConstraint({
+      await releaseUniqueConstraint('ewity_category', constraintValue, constraintDb);
+      const reclaimed = await claimOrGetUniqueConstraint({
         scope: 'ewity_category',
-        value: ewityCategoryId,
+        value: constraintValue,
         targetCollection: 'categories',
         targetId: ref.id,
         allowExistingConflict: true,
+        db: constraintDb,
       });
+      if (!reclaimed.claimed && reclaimed.existingTargetId) {
+        cache.set(cacheKey, reclaimed.existingTargetId);
+        return reclaimed.existingTargetId;
+      }
     }
   }
 
@@ -395,6 +742,7 @@ async function ensureCategory(
     image: '',
     parentId: null,
     ewityCategoryId: ewityCategoryId || null,
+    ...(stableKey ? { ewityCategoryKey: stableKey } : {}),
     ewityLocationId: locationId,
     syncSource: 'ewity',
     lastSyncedAt: FieldValue.serverTimestamp(),
@@ -407,13 +755,32 @@ async function ensureCategory(
   return ref.id;
 }
 
-async function upsertEwityProduct(
+export interface CatalogueSyncDeps {
+  db?: typeof adminDb;
+  getLocationCataloguePageFn?: typeof ewityClient.getLocationCataloguePage;
+  lookupCatalogueVariantsFn?: typeof ewityClient.lookupCatalogueVariants;
+  getEffectiveLocationIdFn?: () => Promise<string>;
+  acquireLeaseFn?: typeof acquireDistributedLease;
+  renewLeaseFn?: typeof renewDistributedLease;
+  releaseLeaseFn?: typeof releaseDistributedLease;
+  maxDeactivationRatio?: number;
+  heartbeatIntervalMs?: number;
+  leaseMs?: number;
+  skipLockCheck?: boolean;
+}
+
+export async function upsertEwityProduct(
   rawProduct: Record<string, unknown>,
   locationId: string,
   categoryCache: Map<string, string>,
   counts: SyncCounts,
-  seenEwityProductIds: Set<string>
+  seenEwityProductIds: Set<string>,
+  options?: {
+    db?: typeof adminDb;
+    errors?: string[];
+  }
 ) {
+  const db = options?.db || adminDb;
   const ewityProductId = toStringOrNull(rawProduct.id ?? rawProduct.product_id);
   if (!ewityProductId) {
     throw new Error('Skipped Ewity catalogue item missing product id.');
@@ -489,45 +856,54 @@ async function upsertEwityProduct(
   );
   const taxInfo = rawProduct.taxes ?? rawProduct.tax ?? null;
   const imageUrl = extractImageUrl(rawProduct);
-  const categoryId = await ensureCategory(
-    rawProduct,
-    locationId,
-    categoryCache,
-    counts
-  );
+  const categoryId = options?.db
+    ? 'uncategorized'
+    : await ensureCategory(rawProduct, locationId, categoryCache, counts);
 
   // Match strictly by ewityProductId (never by name)
-  const existingSnap = await adminDb
+  const existingSnap = await db
     .collection('products')
     .where('ewityProductId', '==', ewityProductId)
     .limit(1)
     .get();
 
   if (existingSnap.empty) {
-    const newRef = adminDb.collection('products').doc();
-    const claim = await claimOrGetUniqueConstraint({
-      scope: 'ewity_product',
-      value: ewityProductId,
-      targetCollection: 'products',
-      targetId: newRef.id,
-      allowExistingConflict: true,
-    });
+    const newRef = db.collection('products').doc();
+    const claim = options?.db
+      ? { claimed: true as const, existingTargetId: undefined }
+      : await claimOrGetUniqueConstraint({
+          scope: 'ewity_product',
+          value: ewityProductId,
+          targetCollection: 'products',
+          targetId: newRef.id,
+          allowExistingConflict: true,
+        });
     if (!claim.claimed && claim.existingTargetId) {
       // Canonical doc already mapped by unique_constraints (possibly missing ewityProductId/category
       // or deleted after a previous manual delete) — restore all Ewity-mastered fields cleanly.
-      const canonicalRef = adminDb.collection('products').doc(claim.existingTargetId);
+      const canonicalRef = db.collection('products').doc(claim.existingTargetId);
       const canonicalSnap = await canonicalRef.get();
       const canonicalData = canonicalSnap.exists ? canonicalSnap.data() || {} : {};
+      const safeCanonicalPrice = resolveSafeProductPrice(
+        basePrice,
+        canonicalData.price,
+        ewityProductId,
+        options?.errors
+      );
+      const safeCanonicalVariants = mergePreservedVariantPrices(
+        normalizedVariants,
+        canonicalData.variants
+      );
       const mergePayload: Record<string, unknown> = {
         name,
-        price: basePrice,
+        price: safeCanonicalPrice,
         category:
           categoryId !== 'uncategorized'
             ? categoryId
             : canonicalData.category || 'uncategorized',
         stock: totalStock,
         hasStockCount,
-        variants: normalizedVariants,
+        variants: safeCanonicalVariants,
         sku,
         barcode,
         brand,
@@ -610,14 +986,24 @@ async function upsertEwityProduct(
   // existing slug/URL, custom description if already set on storefront)
   const existingDoc = existingSnap.docs[0];
   const existingData = existingDoc.data() || {};
+  const safePrice = resolveSafeProductPrice(
+    basePrice,
+    existingData.price,
+    ewityProductId,
+    options?.errors
+  );
+  const safeVariants = mergePreservedVariantPrices(
+    normalizedVariants,
+    existingData.variants
+  );
 
   const updatePayload: Record<string, unknown> = {
     name,
-    price: basePrice,
+    price: safePrice,
     category: categoryId !== 'uncategorized' ? categoryId : existingData.category || 'uncategorized',
     stock: totalStock,
     hasStockCount,
-    variants: normalizedVariants,
+    variants: safeVariants,
     sku,
     barcode,
     brand,
@@ -657,25 +1043,52 @@ async function upsertEwityProduct(
 export async function runFullCatalogueSync(
   syncType: SyncType = 'manual',
   triggeredBy: string = 'system',
-  overrideLocationId?: string
+  overrideLocationId?: string,
+  deps?: CatalogueSyncDeps
 ): Promise<SyncRunResult> {
+  const db = deps?.db || adminDb;
   const startedAt = new Date().toISOString();
+  const resolveLocationId = deps?.getEffectiveLocationIdFn || getEffectiveOnlineLocationId;
   const locationId = (
-    overrideLocationId || (await getEffectiveOnlineLocationId())
+    overrideLocationId || (await resolveLocationId())
   ).trim();
 
-  const status = getEwityConfigStatus(locationId);
-  if (!status.configured) {
-    throw new EwityConfigError(status.missingVars);
+  if (!deps?.db) {
+    const status = getEwityConfigStatus(locationId);
+    if (!status.configured) {
+      throw new EwityConfigError(status.missingVars);
+    }
   }
 
+  const leaseMs = deps?.leaseMs ?? LOCK_LEASE_MS;
   const lockOwner = buildLeaseOwnerId(`${syncType}:${triggeredBy}`);
-  const acquired = await acquireLock(lockOwner);
-  if (!acquired) {
-    throw new Error('Another Ewity catalogue sync is already in progress.');
+  let lockHeld = false;
+  if (!deps?.skipLockCheck) {
+    const acquired = await acquireLock(lockOwner, {
+      acquireFn: deps?.acquireLeaseFn
+        ? (docPath, ownerId) => deps.acquireLeaseFn!(docPath, ownerId, leaseMs)
+        : undefined,
+    });
+    if (!acquired) {
+      throw new Error('Another Ewity catalogue sync is already in progress.');
+    }
+    lockHeld = true;
   }
 
-  const logRef = adminDb.collection(SYNC_LOGS_COLLECTION).doc();
+  const heartbeat = lockHeld
+    ? startLeaseHeartbeat({
+        docPath: LOCK_DOC_PATH,
+        ownerId: lockOwner,
+        leaseMs,
+        intervalMs: deps?.heartbeatIntervalMs,
+        renewFn: deps?.renewLeaseFn,
+        onLost: (reason) => {
+          console.error('[EwitySync] Lease lost during catalogue sync:', reason);
+        },
+      })
+    : null;
+
+  const logRef = db.collection(SYNC_LOGS_COLLECTION).doc();
   const counts: SyncCounts = {
     fetched: 0,
     created: 0,
@@ -687,9 +1100,15 @@ export async function runFullCatalogueSync(
   const errors: string[] = [];
   const seenEwityProductIds = new Set<string>();
   const categoryCache = new Map<string, string>();
+  const maxDeactivationRatio = deps?.maxDeactivationRatio ?? getMaxDeactivationRatio();
+  const getPageFn =
+    deps?.getLocationCataloguePageFn ||
+    ewityClient.getLocationCataloguePage.bind(ewityClient);
+  let leaseLost = false;
+  let deactivationBlockedReason: string | null = null;
 
   try {
-    await adminDb.doc(STATUS_DOC_PATH).set(
+    await db.doc(STATUS_DOC_PATH).set(
       {
         isRunning: true,
         lastRunStartedAt: FieldValue.serverTimestamp(),
@@ -701,25 +1120,51 @@ export async function runFullCatalogueSync(
 
     let currentPage = 1;
     let lastPage = 1;
+    const PAGE_SIZE = 100;
     const MAX_PAGES = 200; // hard safety bound
+    let paginationComplete = false;
+    let abortedDueToInvalidPage = false;
 
     do {
-      const pageRes = await ewityClient.getLocationCataloguePage(
-        locationId,
+      heartbeat?.assertOwned();
+      const pageRes = await getPageFn(locationId, currentPage, PAGE_SIZE);
+      const validation = validateCataloguePageResponse(
+        pageRes,
         currentPage,
-        100
+        PAGE_SIZE,
+        counts.fetched
       );
+
+      if (validation.malformed) {
+        abortedDueToInvalidPage = true;
+        paginationComplete = false;
+        deactivationBlockedReason =
+          validation.reason || 'Malformed catalogue response; aborting reconciliation.';
+        if (errors.length < 50) errors.push(deactivationBlockedReason);
+        break;
+      }
+
+      if (validation.empty) {
+        paginationComplete = false;
+        deactivationBlockedReason =
+          validation.reason || 'Empty catalogue response; skipping product deactivation.';
+        if (errors.length < 50) errors.push(deactivationBlockedReason);
+        break;
+      }
+
       const items = pageRes.data || [];
       counts.fetched += items.length;
 
       for (const item of items) {
+        heartbeat?.assertOwned();
         try {
           await upsertEwityProduct(
             item,
             locationId,
             categoryCache,
             counts,
-            seenEwityProductIds
+            seenEwityProductIds,
+            deps?.db ? { db, errors } : { errors }
           );
         } catch (itemErr) {
           counts.failed += 1;
@@ -729,42 +1174,112 @@ export async function runFullCatalogueSync(
         }
       }
 
-      lastPage =
-        typeof pageRes.pagination?.lastPage === 'number' &&
-        pageRes.pagination.lastPage >= 1
-          ? Math.min(pageRes.pagination.lastPage, MAX_PAGES)
-          : currentPage;
+      if (validation.paginationComplete) {
+        paginationComplete = true;
+        lastPage = currentPage;
+        break;
+      }
+
+      if (!validation.hasExplicitPagination || validation.reason) {
+        paginationComplete = false;
+        deactivationBlockedReason =
+          validation.reason ||
+          'Missing or ambiguous pagination metadata; skipping product deactivation.';
+        if (errors.length < 50) errors.push(deactivationBlockedReason);
+        if (validation.lastPage <= currentPage) {
+          break;
+        }
+      }
+
+      lastPage = Math.min(validation.lastPage, MAX_PAGES);
+      if (currentPage >= MAX_PAGES && validation.lastPage > MAX_PAGES) {
+        paginationComplete = false;
+        deactivationBlockedReason = `Catalogue exceeded MAX_PAGES (${MAX_PAGES}); skipping product deactivation.`;
+        if (errors.length < 50) errors.push(deactivationBlockedReason);
+        break;
+      }
+
       currentPage += 1;
     } while (currentPage <= lastPage);
 
+    heartbeat?.assertOwned();
+
     // Reconciliation: mark previously Ewity-synced products for this location
     // that are no longer returned as inactive (never delete existing records).
-    const existingSyncedSnap = await adminDb
-      .collection('products')
-      .where('ewityLocationId', '==', locationId)
-      .get();
+    // Strictly guarded against empty, partial, malformed, or ambiguous pagination results
+    // and mass-deactivation spikes exceeding EWITY_MAX_DEACTIVATION_RATIO.
+    const canReconcileDeactivations =
+      !abortedDueToInvalidPage &&
+      paginationComplete &&
+      counts.fetched > 0 &&
+      counts.failed === 0 &&
+      seenEwityProductIds.size > 0 &&
+      !deactivationBlockedReason;
 
-    for (const docSnap of existingSyncedSnap.docs) {
-      const data = docSnap.data();
-      const ewityId = toStringOrNull(data.ewityProductId);
-      if (ewityId && !seenEwityProductIds.has(ewityId) && data.isActive !== false) {
-        await docSnap.ref.set(
-          {
-            isActive: false,
-            isAvailable: false,
-            outOfStock: true,
-            lastSyncedAt: FieldValue.serverTimestamp(),
-            updatedAt: FieldValue.serverTimestamp(),
-          },
-          { merge: true }
-        );
-        counts.deactivated += 1;
+    if (canReconcileDeactivations) {
+      const existingSyncedSnap = await db
+        .collection('products')
+        .where('ewityLocationId', '==', locationId)
+        .get();
+
+      const candidatesToDeactivate: typeof existingSyncedSnap.docs = [];
+      let activeSyncedCount = 0;
+
+      for (const docSnap of existingSyncedSnap.docs) {
+        const data = docSnap.data();
+        const ewityId = toStringOrNull(data.ewityProductId);
+        if (!ewityId || data.isActive === false) continue;
+        activeSyncedCount += 1;
+        if (!seenEwityProductIds.has(ewityId)) {
+          candidatesToDeactivate.push(docSnap);
+        }
       }
+
+      const deactivationRatio =
+        activeSyncedCount > 0
+          ? candidatesToDeactivate.length / activeSyncedCount
+          : 0;
+
+      if (
+        candidatesToDeactivate.length > 0 &&
+        deactivationRatio > maxDeactivationRatio
+      ) {
+        const thresholdMsg =
+          `Blocked mass product deactivation: ${candidatesToDeactivate.length}/${activeSyncedCount} ` +
+          `(${(deactivationRatio * 100).toFixed(1)}%) exceeds EWITY_MAX_DEACTIVATION_RATIO ` +
+          `(${(maxDeactivationRatio * 100).toFixed(1)}%). All active products were preserved.`;
+        console.warn('[EwitySync]', thresholdMsg);
+        deactivationBlockedReason = thresholdMsg;
+        if (errors.length < 50) errors.push(thresholdMsg);
+      } else {
+        for (const docSnap of candidatesToDeactivate) {
+          heartbeat?.assertOwned();
+          await docSnap.ref.set(
+            {
+              isActive: false,
+              isAvailable: false,
+              outOfStock: true,
+              lastSyncedAt: FieldValue.serverTimestamp(),
+              updatedAt: FieldValue.serverTimestamp(),
+            },
+            { merge: true }
+          );
+          counts.deactivated += 1;
+        }
+      }
+    } else if (!deactivationBlockedReason && counts.failed > 0) {
+      const msg = `Skipped product deactivation because ${counts.failed} item(s) failed to sync.`;
+      deactivationBlockedReason = msg;
+      if (errors.length < 50) errors.push(msg);
     }
 
     const completedAt = new Date().toISOString();
     const runStatus: SyncRunResult['status'] =
-      counts.failed > 0 ? 'partial' : 'completed';
+      abortedDueToInvalidPage
+        ? 'failed'
+        : counts.failed > 0 || Boolean(deactivationBlockedReason) || errors.length > 0
+          ? 'partial'
+          : 'completed';
 
     await logRef.set({
       type: syncType,
@@ -781,11 +1296,11 @@ export async function runFullCatalogueSync(
     const intervalMs = getEwityConfig().syncIntervalMinutes * 60 * 1000;
     const nextScheduledSyncAt = new Date(Date.now() + intervalMs).toISOString();
 
-    await adminDb.doc(STATUS_DOC_PATH).set(
+    await db.doc(STATUS_DOC_PATH).set(
       {
         isRunning: false,
         lastSyncStatus: runStatus,
-        lastSuccessAt: FieldValue.serverTimestamp(),
+        ...(runStatus !== 'failed' ? { lastSuccessAt: FieldValue.serverTimestamp() } : {}),
         lastError: errors.length > 0 ? errors[0] : null,
         lastCounts: counts,
         onlineLocationId: locationId,
@@ -806,6 +1321,9 @@ export async function runFullCatalogueSync(
       completedAt,
     };
   } catch (err) {
+    if (err instanceof LeaseLostError) {
+      leaseLost = true;
+    }
     const completedAt = new Date().toISOString();
     const errMsg = err instanceof Error ? err.message : String(err);
     errors.push(errMsg);
@@ -824,24 +1342,30 @@ export async function runFullCatalogueSync(
       })
       .catch(() => {});
 
-    await adminDb
-      .doc(STATUS_DOC_PATH)
-      .set(
-        {
-          isRunning: false,
-          lastSyncStatus: 'failed',
-          lastError: errMsg,
-          lastCounts: counts,
-          onlineLocationId: locationId,
-          updatedAt: FieldValue.serverTimestamp(),
-        },
-        { merge: true }
-      )
-      .catch(() => {});
+    // Never overwrite isRunning=false if another instance/revision owns the lock now
+    if (!leaseLost) {
+      await db
+        .doc(STATUS_DOC_PATH)
+        .set(
+          {
+            isRunning: false,
+            lastSyncStatus: 'failed',
+            lastError: errMsg,
+            lastCounts: counts,
+            onlineLocationId: locationId,
+            updatedAt: FieldValue.serverTimestamp(),
+          },
+          { merge: true }
+        )
+        .catch(() => {});
+    }
 
     throw err;
   } finally {
-    await releaseLock(lockOwner);
+    heartbeat?.stop();
+    if (lockHeld) {
+      await releaseLock(lockOwner, { releaseFn: deps?.releaseLeaseFn });
+    }
   }
 }
 
@@ -849,25 +1373,46 @@ export async function runIncrementalVariantLookup(
   variantIds: Array<string | number>,
   triggeredBy: string = 'webhook',
   overrideLocationId?: string,
-  options?: { deactivateMissing?: boolean }
+  options?: { deactivateMissing?: boolean },
+  deps?: CatalogueSyncDeps
 ): Promise<SyncRunResult> {
+  const db = deps?.db || adminDb;
   const startedAt = new Date().toISOString();
+  const resolveLocationId = deps?.getEffectiveLocationIdFn || getEffectiveOnlineLocationId;
   const locationId = (
-    overrideLocationId || (await getEffectiveOnlineLocationId())
+    overrideLocationId || (await resolveLocationId())
   ).trim();
 
-  const status = getEwityConfigStatus(locationId);
-  if (!status.configured) {
-    throw new EwityConfigError(status.missingVars);
+  if (!deps?.db) {
+    const status = getEwityConfigStatus(locationId);
+    if (!status.configured) {
+      throw new EwityConfigError(status.missingVars);
+    }
   }
 
+  const leaseMs = deps?.leaseMs ?? LOCK_LEASE_MS;
   const lockOwner = buildLeaseOwnerId(`incremental:${triggeredBy}`);
-  const acquired = await acquireLock(lockOwner);
+  const acquired = await acquireLock(lockOwner, {
+    acquireFn: deps?.acquireLeaseFn
+      ? (docPath, ownerId) => deps.acquireLeaseFn!(docPath, ownerId, leaseMs)
+      : undefined,
+  });
   if (!acquired) {
     throw new Error('Another Ewity catalogue sync is already in progress.');
   }
 
-  const logRef = adminDb.collection(SYNC_LOGS_COLLECTION).doc();
+  const heartbeat = startLeaseHeartbeat({
+    docPath: LOCK_DOC_PATH,
+    ownerId: lockOwner,
+    leaseMs,
+    intervalMs: deps?.heartbeatIntervalMs,
+    renewFn: deps?.renewLeaseFn,
+    onLost: (reason) => {
+      console.error('[EwitySync] Lease lost during incremental lookup:', reason);
+    },
+  });
+
+  const logRef = db.collection(SYNC_LOGS_COLLECTION).doc();
   const counts: SyncCounts = {
     fetched: 0,
     created: 0,
@@ -882,13 +1427,18 @@ export async function runIncrementalVariantLookup(
   const requestedVariantIds = Array.from(
     new Set(variantIds.map((v) => String(v).trim()).filter(Boolean))
   );
+  const lookupFn =
+    deps?.lookupCatalogueVariantsFn ||
+    ewityClient.lookupCatalogueVariants.bind(ewityClient);
 
   try {
-    const items = await ewityClient.lookupCatalogueVariants(locationId, requestedVariantIds);
+    heartbeat.assertOwned();
+    const items = await lookupFn(locationId, requestedVariantIds);
     counts.fetched = items.length;
     const returnedVariantIds = new Set<string>();
 
     for (const item of items) {
+      heartbeat.assertOwned();
       try {
         const pid = toStringOrNull(item.id ?? item.product_id);
         if (pid) returnedVariantIds.add(pid);
@@ -903,7 +1453,8 @@ export async function runIncrementalVariantLookup(
           locationId,
           categoryCache,
           counts,
-          seenEwityProductIds
+          seenEwityProductIds,
+          deps?.db ? { db, errors } : { errors }
         );
       } catch (err) {
         counts.failed += 1;
@@ -912,17 +1463,19 @@ export async function runIncrementalVariantLookup(
     }
 
     // Per official Ewity catalogue.updated docs: requested variant_ids omitted from lookup were removed
-    if (options?.deactivateMissing && requestedVariantIds.length > 0) {
+    if (options?.deactivateMissing && requestedVariantIds.length > 0 && counts.failed === 0) {
+      heartbeat.assertOwned();
       const missingVariantIds = new Set(
         requestedVariantIds.filter((vid) => !returnedVariantIds.has(vid))
       );
       if (missingVariantIds.size > 0) {
-        const existingSnap = await adminDb
+        const existingSnap = await db
           .collection('products')
           .where('ewityLocationId', '==', locationId)
           .get();
 
         for (const docSnap of existingSnap.docs) {
+          heartbeat.assertOwned();
           const data = docSnap.data() || {};
           const variants = Array.isArray(data.variants)
             ? (data.variants as Array<Record<string, unknown>>)
@@ -982,7 +1535,7 @@ export async function runIncrementalVariantLookup(
 
     const completedAt = new Date().toISOString();
     const runStatus: SyncRunResult['status'] =
-      counts.failed > 0 ? 'partial' : 'completed';
+      counts.failed > 0 || errors.length > 0 ? 'partial' : 'completed';
 
     await logRef.set({
       type: 'webhook',
@@ -996,7 +1549,7 @@ export async function runIncrementalVariantLookup(
       createdAt: FieldValue.serverTimestamp(),
     });
 
-    await adminDb.doc(STATUS_DOC_PATH).set(
+    await db.doc(STATUS_DOC_PATH).set(
       {
         isRunning: false,
         lastSyncStatus: runStatus,
@@ -1020,8 +1573,61 @@ export async function runIncrementalVariantLookup(
       completedAt,
     };
   } finally {
-    await releaseLock(lockOwner);
+    heartbeat.stop();
+    await releaseLock(lockOwner, { releaseFn: deps?.releaseLeaseFn });
   }
+}
+
+/**
+ * Safely detects and clears a stale `settings/ewity_status.isRunning: true` flag
+ * left behind by an uncatchable hard crash (e.g. SIGKILL/OOM).
+ * NEVER overrides an active distributed lease.
+ */
+export async function reconcileStaleSyncStatus(deps?: {
+  db?: typeof adminDb;
+  nowFn?: () => number;
+}): Promise<{ cleared: boolean; isRunning: boolean }> {
+  const db = deps?.db || adminDb;
+  const nowFn = deps?.nowFn || Date.now;
+  const statusRef = db.doc(STATUS_DOC_PATH);
+  const lockRef = db.doc(LOCK_DOC_PATH);
+
+  return db.runTransaction(async (tx) => {
+    const [statusSnap, lockSnap] = await Promise.all([
+      tx.get(statusRef),
+      tx.get(lockRef),
+    ]);
+    if (!statusSnap.exists) {
+      return { cleared: false, isRunning: false };
+    }
+    const statusData = statusSnap.data() || {};
+    if (statusData.isRunning !== true) {
+      return { cleared: false, isRunning: false };
+    }
+
+    const now = nowFn();
+    const lockData = lockSnap.exists ? lockSnap.data() || {} : {};
+    const expiresAtMs = typeof lockData.expiresAtMs === 'number' ? lockData.expiresAtMs : 0;
+    const leaseActive = lockData.running === true && expiresAtMs > now;
+    if (leaseActive) {
+      return { cleared: false, isRunning: true };
+    }
+
+    tx.set(
+      statusRef,
+      {
+        isRunning: false,
+        lastSyncStatus: 'failed',
+        lastError:
+          statusData.lastError ||
+          'Previous sync stopped unexpectedly (expired lease cleared automatically).',
+        staleClearedAtMs: now,
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+    return { cleared: true, isRunning: false };
+  });
 }
 
 export async function getSafeEwityDashboardState() {
@@ -1036,6 +1642,12 @@ export async function getSafeEwityDashboardState() {
   let iamError: string | null = null;
 
   try {
+    await reconcileStaleSyncStatus().catch((err) => {
+      if (!isPermissionDeniedError(err)) {
+        console.warn('[EwitySync] Could not reconcile stale sync status:', err);
+      }
+    });
+
     const [statusSnap, cfgSnap, syncedProductsCountSnap, failedLogsCountSnap, logsSnap] =
       await Promise.all([
         adminDb.doc(STATUS_DOC_PATH).get(),

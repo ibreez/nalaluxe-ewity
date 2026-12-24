@@ -70,7 +70,8 @@ export function getEwityConfig(): EwityConfig {
       ? Math.round(rawPollSeconds)
       : 45;
 
-  const schedulerEnabled = process.env.EWITY_ENABLE_SCHEDULER !== 'false';
+  // Strict opt-in: only the literal string "true" enables the background scheduler.
+  const schedulerEnabled = process.env.EWITY_ENABLE_SCHEDULER === 'true';
 
   return {
     baseUrl,
@@ -111,6 +112,71 @@ function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+export const EWITY_DEFAULT_MAX_RETRIES = 3;
+export const EWITY_HARD_MAX_RETRIES = 5;
+export const EWITY_BASE_RETRY_DELAY_MS = 1_000;
+export const EWITY_MAX_BACKOFF_BASE_MS = 15_000;
+export const EWITY_MAX_RETRY_DELAY_MS = 30_000;
+
+/**
+ * Parses an HTTP `Retry-After` header supporting both RFC 9110 numeric
+ * delay-seconds and HTTP-date formats. Returns `null` for missing, negative,
+ * or invalid header values so callers fall back to jittered exponential backoff.
+ */
+export function parseRetryAfterMs(
+  headerValue: string | null | undefined,
+  nowMs: number = Date.now(),
+  maxDelayMs: number = EWITY_MAX_RETRY_DELAY_MS
+): number | null {
+  if (typeof headerValue !== 'string') return null;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return null;
+
+  if (/^[+-]?\d+(?:\.\d+)?$/.test(trimmed)) {
+    const seconds = Number(trimmed);
+    if (!Number.isFinite(seconds) || seconds < 0) return null;
+    return Math.min(Math.round(seconds * 1000), maxDelayMs);
+  }
+
+  const parsedDateMs = Date.parse(trimmed);
+  if (Number.isFinite(parsedDateMs)) {
+    const deltaMs = Math.max(0, parsedDateMs - nowMs);
+    return Math.min(Math.round(deltaMs), maxDelayMs);
+  }
+
+  return null;
+}
+
+/**
+ * Computes retry delay in milliseconds. Honors valid `Retry-After` headers
+ * (numeric or HTTP-date, capped at `maxDelayMs`); otherwise applies equal
+ * jitter strictly within `[0.5 * base, 1.0 * base]` to reduce retry storms.
+ */
+export function computeRetryDelayMs(params: {
+  attempt: number;
+  retryAfterHeader?: string | null;
+  nowMs?: number;
+  randomFn?: () => number;
+  maxDelayMs?: number;
+}): number {
+  const maxDelayMs = params.maxDelayMs ?? EWITY_MAX_RETRY_DELAY_MS;
+  const retryAfterMs = parseRetryAfterMs(params.retryAfterHeader, params.nowMs, maxDelayMs);
+  if (retryAfterMs !== null) {
+    return retryAfterMs;
+  }
+
+  const safeAttempt = Math.max(0, Math.floor(params.attempt));
+  const baseMs = Math.min(
+    EWITY_BASE_RETRY_DELAY_MS * Math.pow(2, safeAttempt),
+    EWITY_MAX_BACKOFF_BASE_MS,
+    maxDelayMs
+  );
+  const rawRand = (params.randomFn || Math.random)();
+  const clampedRand = Number.isFinite(rawRand) ? Math.min(1, Math.max(0, rawRand)) : 0.5;
+  const jittered = Math.round(baseMs * (0.5 + 0.5 * clampedRand));
+  return Math.min(jittered, maxDelayMs);
+}
+
 export interface EwityRequestOptions {
   method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   body?: unknown;
@@ -119,6 +185,7 @@ export interface EwityRequestOptions {
   maxRetries?: number;
   requireLocationId?: boolean;
   overrideLocationId?: string;
+  randomFn?: () => number;
 }
 
 function extractEwityErrorDetail(payload: unknown): string | null {
@@ -376,7 +443,14 @@ export class EwityClient {
 
     const method = options.method || 'GET';
     const timeoutMs = options.timeoutMs ?? this.defaultTimeoutMs;
-    const maxRetries = options.maxRetries ?? this.defaultMaxRetries;
+    const requestedRetries = options.maxRetries ?? this.defaultMaxRetries;
+    const maxRetries = Math.max(
+      0,
+      Math.min(
+        Number.isFinite(requestedRetries) ? Math.floor(requestedRetries) : EWITY_DEFAULT_MAX_RETRIES,
+        EWITY_HARD_MAX_RETRIES
+      )
+    );
 
     const cleanPath = endpointPath.startsWith('/')
       ? endpointPath
@@ -445,13 +519,13 @@ export class EwityClient {
           throw apiErr;
         }
 
-        // Respect Retry-After header for 429 rate limits when supplied
+        // Respect Retry-After header (numeric or HTTP-date); otherwise use equal-jitter backoff
         const retryAfterHeader = res.headers.get('retry-after');
-        const retryAfterSec = retryAfterHeader ? Number(retryAfterHeader) : NaN;
-        const delayMs =
-          Number.isFinite(retryAfterSec) && retryAfterSec > 0
-            ? Math.min(retryAfterSec * 1000, 30000)
-            : Math.min(1000 * Math.pow(2, attempt), 15000);
+        const delayMs = computeRetryDelayMs({
+          attempt,
+          retryAfterHeader,
+          randomFn: options.randomFn,
+        });
 
         console.warn('[EwityClient] Transient error, retrying', {
           method,
@@ -466,7 +540,7 @@ export class EwityClient {
         clearTimeout(timer);
         lastError = err;
 
-        if (err instanceof EwityApiError && !err.retryable) {
+        if (err instanceof EwityApiError) {
           throw err;
         }
 
@@ -480,7 +554,10 @@ export class EwityClient {
           throw new EwityApiError(message, 504);
         }
 
-        const delayMs = Math.min(1000 * Math.pow(2, attempt), 15000);
+        const delayMs = computeRetryDelayMs({
+          attempt,
+          randomFn: options.randomFn,
+        });
         console.warn('[EwityClient] Network/timeout error, retrying', {
           method,
           path: cleanPath,
@@ -621,8 +698,9 @@ export class EwityClient {
       body: payload,
       requireLocationId: true,
       overrideLocationId: payload.online_location_id,
-      // Do not automatically retry order creation blindly on 5xx if upstream may have accepted it
-      maxRetries: 1,
+      // Never auto-retry order creation: POST /orders is non-idempotent and timeout/5xx
+      // may occur after Ewity already created the order.
+      maxRetries: 0,
     });
   }
 

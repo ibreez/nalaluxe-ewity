@@ -313,7 +313,9 @@ export async function buildAppUiTabDocument(
   }).length;
 
   const statusData = statusSnap.exists ? statusSnap.data() || {} : {};
-  const lastSyncDisplay = toIsoDisplay(statusData.lastSuccessfulSyncAt || statusData.lastRunCompletedAt);
+  const lastSyncDisplay = toIsoDisplay(
+    statusData.lastSuccessAt || statusData.lastSuccessfulSyncAt || statusData.lastRunCompletedAt
+  );
   const companyLabel = clamp(
     claims?.company?.name || claims?.company?.domain || 'NalaLuxe',
     80

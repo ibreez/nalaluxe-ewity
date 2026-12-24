@@ -36,6 +36,8 @@ import {
   restartEwityScheduler,
   startEwityScheduler,
   stopEwityScheduler,
+  trackBackgroundJob,
+  waitForActiveEwityJobs,
 } from './server/schedulerService.js';
 import {
   claimEwityWebhook,
@@ -895,6 +897,8 @@ async function startServer() {
         { selectedLocationId: selectedLocationId || null }
       );
 
+      // Restarts the scheduler on the handling instance only; other instances pick up
+      // saved settings/ewity_config changes on their next scheduled tick.
       void restartEwityScheduler();
 
       res.json({ success: true });
@@ -1057,12 +1061,14 @@ async function startServer() {
         message: claim.duplicate ? claim.reason : 'Webhook received and queued for processing.',
       });
       if (claim.proceed) {
-        void processClaimedEwityWebhook(claim.eventDocId, claim.eventType, payload).catch((err) => {
-          console.error(
-            `[EwityWebhook] Unhandled background error (${claim.eventDocId}):`,
-            err instanceof Error ? err.message : err
-          );
-        });
+        void trackBackgroundJob(
+          processClaimedEwityWebhook(claim.eventDocId, claim.eventType, payload).catch((err) => {
+            console.error(
+              `[EwityWebhook] Unhandled background error (${claim.eventDocId}):`,
+              err instanceof Error ? err.message : err
+            );
+          })
+        );
       }
     } catch (err) {
       const formatted = formatAdminFirestoreError(err);
@@ -1364,7 +1370,10 @@ async function startServer() {
       return res.status(400).json({ error: 'Valid paymentId is required.' });
     }
     try {
-      const result = await recordPaymentInEwity(paymentId, req.authUser!.uid);
+      const allowRetryAfterManualReview = req.body?.confirmManualRetry === true;
+      const result = await recordPaymentInEwity(paymentId, req.authUser!.uid, {
+        allowRetryAfterManualReview,
+      });
       res.json(result);
     } catch (err) {
       sendPaymentError(res, err);
@@ -1637,26 +1646,43 @@ async function startServer() {
   });
 
   let isShuttingDown = false;
+  const SHUTDOWN_TIMEOUT_MS = 10_000;
   const shutdown = (signal: string) => {
     if (isShuttingDown) return;
     isShuttingDown = true;
-    console.log(`[Server] Received ${signal}. Stopping scheduler and closing HTTP server...`);
+    console.log(
+      `[Server] Received ${signal}. Stopping scheduler, waiting for active jobs, and closing HTTP server...`
+    );
     stopEwityScheduler();
+    const drainPromise = waitForActiveEwityJobs(SHUTDOWN_TIMEOUT_MS - 1_500);
 
     const forceExitTimer = setTimeout(() => {
       console.error('[Server] Forced shutdown after 10s timeout.');
       process.exit(1);
-    }, 10_000);
+    }, SHUTDOWN_TIMEOUT_MS);
     forceExitTimer.unref();
 
     server.close((err) => {
-      clearTimeout(forceExitTimer);
-      if (err) {
-        console.error('[Server] Error while closing HTTP server:', err);
-        process.exit(1);
-      }
-      console.log('[Server] Graceful shutdown complete.');
-      process.exit(0);
+      void drainPromise
+        .then((drainResult) => {
+          clearTimeout(forceExitTimer);
+          if (!drainResult.drained) {
+            console.warn(
+              `[Server] Shutdown completed with ${drainResult.remaining} active background job(s) remaining.`
+            );
+          }
+          if (err) {
+            console.error('[Server] Error while closing HTTP server:', err);
+            process.exit(1);
+          }
+          console.log('[Server] Graceful shutdown complete.');
+          process.exit(0);
+        })
+        .catch((drainErr) => {
+          clearTimeout(forceExitTimer);
+          console.error('[Server] Error while draining background jobs:', drainErr);
+          process.exit(1);
+        });
     });
   };
 

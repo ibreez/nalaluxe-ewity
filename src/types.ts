@@ -204,8 +204,10 @@ export interface PaymentProviderConfigSummary {
 export type EwityOrderSyncStatus =
   | 'not_configured'
   | 'pending'
+  | 'submitting'
   | 'synced'
   | 'pending_retry'
+  | 'needs_manual_review'
   | 'failed';
 
 export type FulfilmentType = 'delivery' | 'pickup';

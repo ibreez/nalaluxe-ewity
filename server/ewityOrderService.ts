@@ -59,15 +59,174 @@ export interface CartValidationOutput {
 
 export interface EwityOrderSyncResult {
   orderId: string;
-  syncStatus: 'not_configured' | 'synced' | 'pending_retry' | 'failed';
+  syncStatus:
+    | 'not_configured'
+    | 'submitting'
+    | 'synced'
+    | 'pending_retry'
+    | 'needs_manual_review'
+    | 'failed';
   ewityOrderId: string | null;
   ewityOrderNumber: string | null;
   ewityStatus: string | null;
   ewityBillId?: string | null;
   ewityPaid?: boolean;
   changed?: boolean;
+  regressed?: boolean;
   websiteStatus?: WebsiteOrderStatus;
   error?: string | null;
+}
+
+const SUBMIT_LOCK_STALE_MS = 2 * 60 * 1000;
+
+function normalizeEwityStatusKey(ewityStatus: string | null | undefined): string {
+  return (ewityStatus || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+}
+
+export function getWebsiteStatusRank(status: WebsiteOrderStatus | string | null | undefined): number {
+  switch (status) {
+    case 'Processing':
+      return 1;
+    case 'Shipped':
+      return 2;
+    case 'Delivered':
+      return 3;
+    case 'Cancelled':
+      return 4;
+    default:
+      return 1;
+  }
+}
+
+export function getEwityStatusRank(ewityStatus: string | null | undefined): number {
+  const s = normalizeEwityStatusKey(ewityStatus);
+  if (!s || s === 'pending') return 10;
+  if (s === 'acknowledged') return 15;
+  if (s === 'accepted') return 20;
+  if (s === 'preparing' || s === 'in_preparation') return 25;
+  if (s === 'ready' || s === 'ready_for_pickup') return 30;
+  if (s === 'dispatched' || s === 'shipped' || s === 'on_delivery' || s === 'out_for_delivery') {
+    return 40;
+  }
+  if (s === 'completed' || s === 'delivered' || s === 'review_requested') return 50;
+  if (s === 'cancelled' || s === 'canceled' || s === 'rejected' || s === 'declined') return 90;
+  return 10;
+}
+
+export function isTerminalWebsiteStatus(status: WebsiteOrderStatus | string | null | undefined): boolean {
+  return status === 'Delivered' || status === 'Cancelled';
+}
+
+export function isTerminalEwityStatus(ewityStatus: string | null | undefined): boolean {
+  const rank = getEwityStatusRank(ewityStatus);
+  return rank === 50 || rank === 90;
+}
+
+/**
+ * Evaluates whether transitioning an order from its current (website, ewity) status
+ * to a candidate (website, ewity) status is strictly forward-only / non-regressive.
+ */
+export function evaluateOrderStatusTransition(params: {
+  previousWebsiteStatus: WebsiteOrderStatus;
+  previousEwityStatus: string | null;
+  nextWebsiteStatus: WebsiteOrderStatus;
+  nextEwityStatus: string;
+}): {
+  allowed: boolean;
+  regressed: boolean;
+  effectiveWebsiteStatus: WebsiteOrderStatus;
+  effectiveEwityStatus: string;
+} {
+  const prevWeb = params.previousWebsiteStatus;
+  const nextWeb = params.nextWebsiteStatus;
+  const prevEw = params.previousEwityStatus;
+  const nextEw = params.nextEwityStatus;
+
+  const prevWebRank = getWebsiteStatusRank(prevWeb);
+  const nextWebRank = getWebsiteStatusRank(nextWeb);
+  const prevEwRank = prevEw ? getEwityStatusRank(prevEw) : 0;
+  const nextEwRank = getEwityStatusRank(nextEw);
+
+  // Never move out of terminal website states (Delivered <-> Cancelled or backwards)
+  if (isTerminalWebsiteStatus(prevWeb) && nextWeb !== prevWeb) {
+    return {
+      allowed: false,
+      regressed: true,
+      effectiveWebsiteStatus: prevWeb,
+      effectiveEwityStatus: prevEw || nextEw,
+    };
+  }
+
+  // Never regress website status (e.g., Shipped -> Processing)
+  if (nextWebRank < prevWebRank) {
+    return {
+      allowed: false,
+      regressed: true,
+      effectiveWebsiteStatus: prevWeb,
+      effectiveEwityStatus: prevEw || nextEw,
+    };
+  }
+
+  // Never move out of terminal Ewity states (e.g., completed -> accepted, cancelled -> completed)
+  if (prevEw && isTerminalEwityStatus(prevEw) && nextEwRank !== prevEwRank) {
+    return {
+      allowed: false,
+      regressed: true,
+      effectiveWebsiteStatus: prevWeb,
+      effectiveEwityStatus: prevEw,
+    };
+  }
+
+  // Never regress Ewity status rank (e.g., on_delivery -> accepted, accepted -> pending)
+  if (prevEw && nextEwRank < prevEwRank) {
+    return {
+      allowed: false,
+      regressed: true,
+      effectiveWebsiteStatus: prevWeb,
+      effectiveEwityStatus: prevEw,
+    };
+  }
+
+  return {
+    allowed: true,
+    regressed: false,
+    effectiveWebsiteStatus: nextWeb,
+    effectiveEwityStatus: nextEw,
+  };
+}
+
+export function isAmbiguousOrderCreationError(err: unknown): boolean {
+  if (err instanceof EwityConfigError) return false;
+  if (err instanceof EwityApiError) {
+    // 429 means rate-limited before acceptance; other 4xx (except 408 timeout) mean rejected.
+    if (err.status === 408) return true;
+    return err.status >= 500;
+  }
+  // Network/socket/abort errors where upstream acceptance is unknown are always ambiguous.
+  return true;
+}
+
+export interface SubmitOrderDeps {
+  db?: typeof adminDb;
+  createOrderFn?: typeof ewityClient.createOrder;
+  getEffectiveLocationIdFn?: () => Promise<string>;
+  nowFn?: () => number;
+  allowRetryAfterManualReview?: boolean;
+  skipConfigCheck?: boolean;
+}
+
+export interface ApplyOrderStatusDeps {
+  db?: typeof adminDb;
+  skipSideEffects?: boolean;
+}
+
+export interface ReconcileOrdersDeps {
+  db?: typeof adminDb;
+  assertLeaseOwned?: () => void;
+  submitOrderFn?: (orderId: string, triggeredBy: string) => Promise<EwityOrderSyncResult>;
+  syncOrderFn?: (orderId: string, triggeredBy: string) => Promise<EwityOrderSyncResult>;
+  getEffectiveLocationIdFn?: () => Promise<string>;
+  skipConfigCheck?: boolean;
 }
 
 function toStringOrNull(val: unknown): string | null {
@@ -497,40 +656,156 @@ export async function validateCartAuthoritative(
  */
 export async function submitOrderToEwity(
   orderId: string,
-  triggeredBy: string = 'checkout'
+  triggeredBy: string = 'checkout',
+  deps?: SubmitOrderDeps
 ): Promise<EwityOrderSyncResult> {
-  const orderRef = adminDb.collection('orders').doc(orderId);
-  const orderSnap = await orderRef.get();
-  if (!orderSnap.exists) {
-    throw new Error('Order not found.');
-  }
+  const db = deps?.db || adminDb;
+  const nowFn = deps?.nowFn || Date.now;
+  const orderRef = db.collection('orders').doc(orderId);
+  const submitOwnerId = `${triggeredBy}:${process.pid}:${nowFn()}:${Math.random().toString(36).slice(2, 8)}`;
 
-  const order = orderSnap.data() || {};
-  const existingEwityOrderId = toStringOrNull(order.ewityOrderId);
-  if (existingEwityOrderId) {
+  // Phase 1: Atomically inspect state and claim the non-idempotent POST /orders lock.
+  const claim = await db.runTransaction(async (tx) => {
+    const orderSnap = await tx.get(orderRef);
+    if (!orderSnap.exists) {
+      throw new Error('Order not found.');
+    }
+
+    const order = orderSnap.data() || {};
+    const existingEwityOrderId = toStringOrNull(order.ewityOrderId);
+    if (existingEwityOrderId) {
+      return {
+        action: 'already_synced' as const,
+        order,
+        ewityOrderId: existingEwityOrderId,
+      };
+    }
+
+    const currentSyncStatus = String(order.ewitySyncStatus || '');
+    if (
+      currentSyncStatus === 'needs_manual_review' &&
+      !deps?.allowRetryAfterManualReview
+    ) {
+      return {
+        action: 'manual_review' as const,
+        order,
+        error:
+          toStringOrNull(order.ewitySyncError) ||
+          'Previous Ewity submission had an ambiguous outcome. Reconcile in Ewity POS before retrying.',
+      };
+    }
+
+    if (currentSyncStatus === 'submitting') {
+      const lockStartedMs = Number(order.ewitySubmitLockAtMs || 0);
+      const ageMs = nowFn() - lockStartedMs;
+      if (lockStartedMs > 0 && ageMs < SUBMIT_LOCK_STALE_MS) {
+        return {
+          action: 'in_progress' as const,
+          order,
+        };
+      }
+
+      // Stale 'submitting' lock means a prior process died mid-POST /orders.
+      // Never blindly resubmit — mark needs_manual_review so staff can verify in Ewity POS.
+      const staleError =
+        'Previous Ewity order submission did not finish cleanly. Verify in Ewity POS before retrying to prevent duplicate orders.';
+      tx.set(
+        orderRef,
+        {
+          ewitySyncStatus: 'needs_manual_review',
+          ewitySyncError: staleError,
+          ewitySubmitLockAtMs: null,
+          ewitySubmitOwnerId: null,
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+      return {
+        action: 'manual_review' as const,
+        order,
+        error: staleError,
+      };
+    }
+
+    tx.set(
+      orderRef,
+      {
+        ewitySyncStatus: 'submitting',
+        ewitySubmitLockAtMs: nowFn(),
+        ewitySubmitOwnerId: submitOwnerId,
+        ewitySyncAttempts: FieldValue.increment(1),
+        updatedAt: FieldValue.serverTimestamp(),
+      },
+      { merge: true }
+    );
+
+    return {
+      action: 'proceed' as const,
+      order,
+    };
+  });
+
+  if (claim.action === 'already_synced') {
     return {
       orderId,
       syncStatus: 'synced',
-      ewityOrderId: existingEwityOrderId,
-      ewityOrderNumber: toStringOrNull(order.ewityOrderNumber),
-      ewityStatus: toStringOrNull(order.ewityStatus),
-      websiteStatus: (order.status as WebsiteOrderStatus) || 'Processing',
+      ewityOrderId: claim.ewityOrderId,
+      ewityOrderNumber: toStringOrNull(claim.order.ewityOrderNumber),
+      ewityStatus: toStringOrNull(claim.order.ewityStatus),
+      websiteStatus: (claim.order.status as WebsiteOrderStatus) || 'Processing',
       error: null,
     };
   }
 
-  const locationId = await getEffectiveOnlineLocationId();
-  const cfgStatus = getEwityConfigStatus(locationId);
-  if (!cfgStatus.configured) {
+  if (claim.action === 'in_progress') {
     return {
       orderId,
-      syncStatus: 'not_configured',
+      syncStatus: 'submitting',
       ewityOrderId: null,
       ewityOrderNumber: null,
       ewityStatus: null,
-      websiteStatus: (order.status as WebsiteOrderStatus) || 'Processing',
-      error: null,
+      websiteStatus: (claim.order.status as WebsiteOrderStatus) || 'Processing',
+      error: 'Order submission to Ewity POS is already in progress.',
     };
+  }
+
+  if (claim.action === 'manual_review') {
+    return {
+      orderId,
+      syncStatus: 'needs_manual_review',
+      ewityOrderId: null,
+      ewityOrderNumber: null,
+      ewityStatus: null,
+      websiteStatus: (claim.order.status as WebsiteOrderStatus) || 'Processing',
+      error: claim.error,
+    };
+  }
+
+  const order = claim.order;
+  const resolveLocationId = deps?.getEffectiveLocationIdFn || getEffectiveOnlineLocationId;
+  const locationId = await resolveLocationId();
+  if (!deps?.skipConfigCheck) {
+    const cfgStatus = getEwityConfigStatus(locationId);
+    if (!cfgStatus.configured) {
+      await orderRef.set(
+        {
+          ewitySyncStatus: 'not_configured',
+          ewitySubmitLockAtMs: null,
+          ewitySubmitOwnerId: null,
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+      return {
+        orderId,
+        syncStatus: 'not_configured',
+        ewityOrderId: null,
+        ewityOrderNumber: null,
+        ewityStatus: null,
+        websiteStatus: (order.status as WebsiteOrderStatus) || 'Processing',
+        error: null,
+      };
+    }
   }
 
   const rawItems = Array.isArray(order.items)
@@ -562,7 +837,8 @@ export async function submitOrderToEwity(
       {
         ewitySyncStatus: 'failed',
         ewitySyncError: errMsg,
-        ewitySyncAttempts: FieldValue.increment(1),
+        ewitySubmitLockAtMs: null,
+        ewitySubmitOwnerId: null,
         ewityLastSyncedAt: FieldValue.serverTimestamp(),
         updatedAt: FieldValue.serverTimestamp(),
       },
@@ -613,8 +889,11 @@ export async function submitOrderToEwity(
     customer_notes: notesParts.join(' | ').slice(0, 1000),
   };
 
+  const createOrderFn =
+    deps?.createOrderFn || ewityClient.createOrder.bind(ewityClient);
+
   try {
-    const apiRes = await ewityClient.createOrder(payload);
+    const apiRes = await createOrderFn(payload);
     const data = apiRes.data || apiRes;
     const ewityOrderId = toStringOrNull(data.id);
     const ewityOrderNumber =
@@ -622,20 +901,10 @@ export async function submitOrderToEwity(
       toStringOrNull((data as Record<string, unknown>).number) ||
       ewityOrderId;
     const ewityStatus = toStringOrNull(data.status) || 'pending';
-    const websiteStatus = mapEwityStatusToWebsiteStatus(ewityStatus);
+    const candidateWebsiteStatus = mapEwityStatusToWebsiteStatus(ewityStatus);
     const billId = extractEwityBillId(data as Record<string, unknown>);
 
-    const statusEvent = {
-      status: websiteStatus,
-      ewityStatus,
-      source: 'website',
-      note: `Submitted to Ewity POS (${ewityOrderNumber || ewityOrderId || 'ID pending'}) by ${triggeredBy}`,
-      at: new Date().toISOString(),
-    };
-
-    const existingHistory = Array.isArray(order.statusHistory) ? order.statusHistory : [];
-
-    if (ewityOrderId) {
+    if (ewityOrderId && !deps?.db) {
       await claimOrGetUniqueConstraint({
         scope: 'ewity_order',
         value: ewityOrderId,
@@ -645,59 +914,98 @@ export async function submitOrderToEwity(
       }).catch(() => {});
     }
 
-    await orderRef.set(
-      {
-        ewityOrderId,
-        ewityOrderNumber,
-        ewityLocationId: locationId,
-        ewityStatus,
-        ewityBillId: billId,
-        ewitySyncStatus: 'synced',
-        ewitySyncError: null,
-        ewitySyncAttempts: FieldValue.increment(1),
-        ewityLastSyncedAt: FieldValue.serverTimestamp(),
-        status: websiteStatus,
-        statusHistory: [...existingHistory, statusEvent],
-        updatedAt: FieldValue.serverTimestamp(),
-      },
-      { merge: true }
-    );
+    const finalWebsiteStatus = await db.runTransaction(async (tx) => {
+      const freshSnap = await tx.get(orderRef);
+      const freshData = freshSnap.exists ? freshSnap.data() || {} : order;
+      const previousWebsiteStatus = (freshData.status as WebsiteOrderStatus) || 'Processing';
+      const previousEwityStatus = toStringOrNull(freshData.ewityStatus);
+      const transition = evaluateOrderStatusTransition({
+        previousWebsiteStatus,
+        previousEwityStatus,
+        nextWebsiteStatus: candidateWebsiteStatus,
+        nextEwityStatus: ewityStatus,
+      });
+      const existingHistory = Array.isArray(freshData.statusHistory)
+        ? freshData.statusHistory
+        : [];
+      const statusEvent = {
+        status: transition.effectiveWebsiteStatus,
+        ewityStatus: transition.effectiveEwityStatus,
+        source: 'website',
+        note: `Submitted to Ewity POS (${ewityOrderNumber || ewityOrderId || 'ID pending'}) by ${triggeredBy}`,
+        at: new Date().toISOString(),
+      };
+
+      tx.set(
+        orderRef,
+        {
+          ewityOrderId,
+          ewityOrderNumber,
+          ewityLocationId: locationId,
+          ewityStatus: transition.effectiveEwityStatus,
+          ewityBillId: billId || toStringOrNull(freshData.ewityBillId),
+          ewitySyncStatus: 'synced',
+          ewitySyncError: null,
+          ewitySubmitLockAtMs: null,
+          ewitySubmitOwnerId: null,
+          ewityLastSyncedAt: FieldValue.serverTimestamp(),
+          status: transition.effectiveWebsiteStatus,
+          statusHistory: [...existingHistory, statusEvent],
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+      return {
+        websiteStatus: transition.effectiveWebsiteStatus,
+        ewityStatus: transition.effectiveEwityStatus,
+      };
+    });
 
     return {
       orderId,
       syncStatus: 'synced',
       ewityOrderId,
       ewityOrderNumber,
-      ewityStatus,
-      websiteStatus,
+      ewityStatus: finalWebsiteStatus.ewityStatus,
+      websiteStatus: finalWebsiteStatus.websiteStatus,
       error: null,
     };
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);
-    const retryable = err instanceof EwityApiError && err.retryable;
-    const nextSyncStatus = retryable ? 'pending_retry' : 'failed';
+    const ambiguous = isAmbiguousOrderCreationError(err);
+    const rateLimited = err instanceof EwityApiError && err.status === 429;
+    const nextSyncStatus: EwityOrderSyncResult['syncStatus'] = ambiguous
+      ? 'needs_manual_review'
+      : rateLimited
+        ? 'pending_retry'
+        : 'failed';
 
     await orderRef.set(
       {
         ewitySyncStatus: nextSyncStatus,
         ewitySyncError: errMsg,
-        ewitySyncAttempts: FieldValue.increment(1),
+        ewitySubmitLockAtMs: null,
+        ewitySubmitOwnerId: null,
         ewityLastSyncedAt: FieldValue.serverTimestamp(),
         updatedAt: FieldValue.serverTimestamp(),
       },
       { merge: true }
     );
 
-    await adminDb
-      .collection('audit_logs')
-      .add({
-        actorUid: triggeredBy,
-        action: 'ewity.order.submit_failed',
-        target: `orders/${orderId}`,
-        metadata: { error: errMsg, retryable },
-        createdAt: FieldValue.serverTimestamp(),
-      })
-      .catch(() => {});
+    if (!deps?.db) {
+      await adminDb
+        .collection('audit_logs')
+        .add({
+          actorUid: triggeredBy,
+          action: ambiguous
+            ? 'ewity.order.submit_needs_manual_review'
+            : 'ewity.order.submit_failed',
+          target: `orders/${orderId}`,
+          metadata: { error: errMsg, ambiguous, rateLimited },
+          createdAt: FieldValue.serverTimestamp(),
+        })
+        .catch(() => {});
+    }
 
     return {
       orderId,
@@ -712,97 +1020,157 @@ export async function submitOrderToEwity(
 
 /**
  * Applies a verified Ewity order status update (from webhook or polling) to the local order
- * and sends customer notifications only when status actually transitions.
+ * inside a Firestore transaction, enforcing forward-only status transitions and ensuring
+ * customer notifications fire only when the committed state actually transitions.
  */
-async function applyEwityOrderStatusUpdate(
+export async function applyEwityOrderStatusUpdate(
   orderRef: FirebaseFirestore.DocumentReference,
-  orderData: Record<string, unknown>,
+  _staleOrderData: Record<string, unknown>,
   ewityStatus: string,
   source: 'ewity_webhook' | 'ewity_poll',
   billId?: string | null,
   note?: string | null,
-  ewityPayment?: { isPaid: boolean; paymentStatus: string | null; paidAmount: number | null }
-): Promise<{ changed: boolean; websiteStatus: WebsiteOrderStatus }> {
-  const previousEwityStatus = toStringOrNull(orderData.ewityStatus);
-  const previousBillId = toStringOrNull(orderData.ewityBillId);
-  const previousWebsiteStatus = (orderData.status as WebsiteOrderStatus) || 'Processing';
-  const nextWebsiteStatus = mapEwityStatusToWebsiteStatus(ewityStatus);
-  const statusChanged =
-    previousEwityStatus !== ewityStatus || previousWebsiteStatus !== nextWebsiteStatus;
-  const billChanged = Boolean(billId && billId !== previousBillId);
-  const changed = statusChanged || billChanged;
+  ewityPayment?: { isPaid: boolean; paymentStatus: string | null; paidAmount: number | null },
+  deps?: ApplyOrderStatusDeps
+): Promise<{ changed: boolean; regressed: boolean; websiteStatus: WebsiteOrderStatus; ewityStatus: string }> {
+  const db = deps?.db || adminDb;
+  const candidateWebsiteStatus = mapEwityStatusToWebsiteStatus(ewityStatus);
 
-  const updates: Record<string, unknown> = {
-    ewityStatus,
-    ewityLastSyncedAt: FieldValue.serverTimestamp(),
-    updatedAt: FieldValue.serverTimestamp(),
-  };
-  if (billId) updates.ewityBillId = billId;
-  if (ewityPayment?.paymentStatus) updates.ewityPaymentStatus = ewityPayment.paymentStatus;
+  const txResult = await db.runTransaction(async (tx) => {
+    const freshSnap = await tx.get(orderRef);
+    if (!freshSnap.exists) {
+      throw new Error('Order not found.');
+    }
+    const freshData = freshSnap.data() || {};
+    const previousEwityStatus = toStringOrNull(freshData.ewityStatus);
+    const previousBillId = toStringOrNull(freshData.ewityBillId);
+    const previousWebsiteStatus = (freshData.status as WebsiteOrderStatus) || 'Processing';
 
-  if (statusChanged) {
-    const existingHistory = Array.isArray(orderData.statusHistory)
-      ? orderData.statusHistory
-      : [];
-    updates.status = nextWebsiteStatus;
-    updates.statusHistory = [
-      ...existingHistory,
-      {
-        status: nextWebsiteStatus,
-        ewityStatus,
+    const transition = evaluateOrderStatusTransition({
+      previousWebsiteStatus,
+      previousEwityStatus,
+      nextWebsiteStatus: candidateWebsiteStatus,
+      nextEwityStatus: ewityStatus,
+    });
+
+    const statusChanged =
+      transition.allowed &&
+      (previousEwityStatus !== transition.effectiveEwityStatus ||
+        previousWebsiteStatus !== transition.effectiveWebsiteStatus);
+    const billChanged = Boolean(billId && billId !== previousBillId);
+    const changed = statusChanged || billChanged;
+
+    const updates: Record<string, unknown> = {
+      ewityLastSyncedAt: FieldValue.serverTimestamp(),
+      updatedAt: FieldValue.serverTimestamp(),
+    };
+    if (transition.allowed) {
+      updates.ewityStatus = transition.effectiveEwityStatus;
+    }
+    if (billId) updates.ewityBillId = billId;
+    if (ewityPayment?.paymentStatus) updates.ewityPaymentStatus = ewityPayment.paymentStatus;
+
+    if (statusChanged) {
+      const existingHistory = Array.isArray(freshData.statusHistory)
+        ? freshData.statusHistory
+        : [];
+      updates.status = transition.effectiveWebsiteStatus;
+      updates.statusHistory = [
+        ...existingHistory,
+        {
+          status: transition.effectiveWebsiteStatus,
+          ewityStatus: transition.effectiveEwityStatus,
+          source,
+          note:
+            note ||
+            `Status updated to ${transition.effectiveEwityStatus} via ${source.replace('_', ' ')}`,
+          at: new Date().toISOString(),
+        },
+      ];
+    }
+
+    tx.set(orderRef, updates, { merge: true });
+
+    return {
+      changed,
+      statusChanged,
+      regressed: transition.regressed,
+      previousWebsiteStatus,
+      previousBillId,
+      websiteStatus: transition.effectiveWebsiteStatus,
+      ewityStatus: transition.effectiveEwityStatus,
+      freshData,
+    };
+  });
+
+  if (txResult.regressed) {
+    console.warn(
+      `[EwityOrderService] Blocked backwards status transition on order ${orderRef.id}: ` +
+        `attempted ewity=${ewityStatus} (${candidateWebsiteStatus}) from ` +
+        `ewity=${txResult.freshData.ewityStatus || 'none'} (${txResult.previousWebsiteStatus}).`
+    );
+  }
+
+  if (!deps?.skipSideEffects) {
+    if (
+      txResult.statusChanged &&
+      txResult.websiteStatus === 'Cancelled' &&
+      txResult.previousWebsiteStatus !== 'Cancelled'
+    ) {
+      await handleOrderCancelledPayment(
+        orderRef.id,
         source,
-        note: note || `Status updated to ${ewityStatus} via ${source.replace('_', ' ')}`,
-        at: new Date().toISOString(),
-      },
-    ];
+        null,
+        `Order cancelled via ${source} (${txResult.ewityStatus}).`
+      ).catch((err) => {
+        console.warn(
+          '[EwityOrderService] Failed to update payment on cancelled order:',
+          err instanceof Error ? err.message : err
+        );
+      });
+    } else if (ewityPayment?.isPaid) {
+      // Ewity POS already reports this order as paid/settled — sync local records without creating duplicates
+      // and without calling non-idempotent POST /orders/{id}/payment.
+      const ewityOrderId = toStringOrNull(txResult.freshData.ewityOrderId) || orderRef.id;
+      await markOrderPaymentSettledFromEwity({
+        orderId: orderRef.id,
+        ewityOrderId,
+        ewityBillId: billId || txResult.previousBillId,
+        ewityStatus: txResult.ewityStatus,
+        source,
+        paidAmount: ewityPayment.paidAmount,
+      }).catch((err) => {
+        console.warn(
+          '[EwityOrderService] Failed to sync Ewity-confirmed paid state:',
+          err instanceof Error ? err.message : err
+        );
+      });
+    } else if (billId || isEwityOrderAcceptedOrProgressed(txResult.ewityStatus)) {
+      // Attempt deferred Ewity payment recording once the order has been accepted/progressed or billed.
+      await reconcileAwaitingEwityPayments(orderRef.id).catch((err) => {
+        console.warn(
+          '[EwityOrderService] Failed to reconcile awaiting Ewity payment:',
+          err instanceof Error ? err.message : err
+        );
+      });
+    }
+
+    if (txResult.statusChanged) {
+      await sendStatusNotificationIfConfigured(
+        orderRef.id,
+        txResult.freshData,
+        txResult.ewityStatus,
+        txResult.websiteStatus
+      );
+    }
   }
 
-  await orderRef.set(updates, { merge: true });
-
-  if (nextWebsiteStatus === 'Cancelled' && previousWebsiteStatus !== 'Cancelled') {
-    await handleOrderCancelledPayment(
-      orderRef.id,
-      source,
-      null,
-      `Order cancelled via ${source} (${ewityStatus}).`
-    ).catch((err) => {
-      console.warn(
-        '[EwityOrderService] Failed to update payment on cancelled order:',
-        err instanceof Error ? err.message : err
-      );
-    });
-  } else if (ewityPayment?.isPaid) {
-    // Ewity POS already reports this order as paid/settled — sync local records without creating duplicates
-    // and without calling non-idempotent POST /orders/{id}/payment.
-    const ewityOrderId = toStringOrNull(orderData.ewityOrderId) || orderRef.id;
-    await markOrderPaymentSettledFromEwity({
-      orderId: orderRef.id,
-      ewityOrderId,
-      ewityBillId: billId || previousBillId,
-      ewityStatus,
-      source,
-      paidAmount: ewityPayment.paidAmount,
-    }).catch((err) => {
-      console.warn(
-        '[EwityOrderService] Failed to sync Ewity-confirmed paid state:',
-        err instanceof Error ? err.message : err
-      );
-    });
-  } else if (billId || isEwityOrderAcceptedOrProgressed(ewityStatus)) {
-    // Attempt deferred Ewity payment recording once the order has been accepted/progressed or billed.
-    await reconcileAwaitingEwityPayments(orderRef.id).catch((err) => {
-      console.warn(
-        '[EwityOrderService] Failed to reconcile awaiting Ewity payment:',
-        err instanceof Error ? err.message : err
-      );
-    });
-  }
-
-  if (statusChanged) {
-    await sendStatusNotificationIfConfigured(orderRef.id, orderData, ewityStatus, nextWebsiteStatus);
-  }
-
-  return { changed, websiteStatus: nextWebsiteStatus };
+  return {
+    changed: txResult.changed,
+    regressed: txResult.regressed,
+    websiteStatus: txResult.websiteStatus,
+    ewityStatus: txResult.ewityStatus,
+  };
 }
 
 /**
@@ -840,15 +1208,16 @@ export async function syncOrderWithEwity(
     ? 'ewity_webhook'
     : 'ewity_poll';
 
-  const { changed, websiteStatus } = await applyEwityOrderStatusUpdate(
-    orderRef,
-    orderData,
-    ewityStatus,
-    source,
-    billId,
-    null,
-    ewityPayment
-  );
+  const { changed, regressed, websiteStatus, ewityStatus: effectiveEwityStatus } =
+    await applyEwityOrderStatusUpdate(
+      orderRef,
+      orderData,
+      ewityStatus,
+      source,
+      billId,
+      null,
+      ewityPayment
+    );
 
   if (ewityOrderNumber && ewityOrderNumber !== toStringOrNull(orderData.ewityOrderNumber)) {
     await orderRef.set({ ewityOrderNumber }, { merge: true }).catch(() => {});
@@ -859,10 +1228,11 @@ export async function syncOrderWithEwity(
     syncStatus: 'synced',
     ewityOrderId,
     ewityOrderNumber,
-    ewityStatus,
+    ewityStatus: effectiveEwityStatus,
     ewityBillId: billId,
     ewityPaid: ewityPayment.isPaid,
     changed,
+    regressed,
     websiteStatus,
     error: null,
   };
@@ -1050,48 +1420,72 @@ export async function processEwityOrderWebhook(
  * Polling fallback for active Ewity-linked orders and retryable failed submissions.
  * Checks PENDING, ACCEPTED, Processing, Shipped, and awaiting_ewity_settlement orders.
  */
-export async function reconcilePendingEwityOrders(): Promise<{
+export async function reconcilePendingEwityOrders(
+  deps?: ReconcileOrdersDeps
+): Promise<{
   retried: number;
   polled: number;
   changed: number;
 }> {
-  const cfg = getEwityConfigStatus(await getEffectiveOnlineLocationId());
-  if (!cfg.configured) return { retried: 0, polled: 0, changed: 0 };
+  const db = deps?.db || adminDb;
+  const resolveLocationId = deps?.getEffectiveLocationIdFn || getEffectiveOnlineLocationId;
+  if (!deps?.skipConfigCheck) {
+    const cfg = getEwityConfigStatus(await resolveLocationId());
+    if (!cfg.configured) return { retried: 0, polled: 0, changed: 0 };
+  }
+
+  const submitFn = deps?.submitOrderFn || ((id: string, by: string) => submitOrderToEwity(id, by));
+  const syncFn = deps?.syncOrderFn || ((id: string, by: string) => syncOrderWithEwity(id, by));
 
   let retried = 0;
   let polled = 0;
   let changed = 0;
 
-  // Retry submissions marked pending_retry (bounded to 10 per tick)
-  const retrySnap = await adminDb
+  deps?.assertLeaseOwned?.();
+
+  // Retry ONLY explicitly safe rate-limited submissions (never `needs_manual_review` or `submitting`).
+  const retrySnap = await db
     .collection('orders')
     .where('ewitySyncStatus', '==', 'pending_retry')
     .limit(10)
     .get();
 
   for (const docSnap of retrySnap.docs) {
+    deps?.assertLeaseOwned?.();
     const attempts = Number(docSnap.data().ewitySyncAttempts) || 0;
     if (attempts >= 5) continue;
-    await submitOrderToEwity(docSnap.id, 'scheduler_retry').catch(() => {});
-    retried += 1;
+    try {
+      const res = await submitFn(docSnap.id, 'scheduler_retry');
+      if (res.syncStatus === 'synced') {
+        retried += 1;
+      }
+    } catch (err) {
+      console.warn(
+        `[EwityOrderService] Retry submission warning for ${docSnap.id}:`,
+        err instanceof Error ? err.message : err
+      );
+    }
   }
+
+  deps?.assertLeaseOwned?.();
 
   // Poll active synced orders across Processing/Shipped, pending/accepted POS statuses,
   // and synced orders still awaiting Ewity settlement.
+  // All three query shapes have matching composite indexes in firestore.indexes.json.
   const [activeSnap, awaitingSnap, posActiveSnap] = await Promise.all([
-    adminDb
+    db
       .collection('orders')
       .where('ewitySyncStatus', '==', 'synced')
       .where('status', 'in', ['Processing', 'Shipped'])
       .limit(20)
       .get(),
-    adminDb
+    db
       .collection('orders')
       .where('ewitySyncStatus', '==', 'synced')
       .where('ewitySettlementStatus', '==', 'awaiting_ewity_settlement')
       .limit(15)
       .get(),
-    adminDb
+    db
       .collection('orders')
       .where('ewitySyncStatus', '==', 'synced')
       .where('ewityStatus', 'in', ['pending', 'accepted', 'PENDING', 'ACCEPTED'])
@@ -1101,14 +1495,19 @@ export async function reconcilePendingEwityOrders(): Promise<{
 
   const pollIds = new Set<string>();
   for (const docSnap of [...activeSnap.docs, ...awaitingSnap.docs, ...posActiveSnap.docs]) {
+    deps?.assertLeaseOwned?.();
     if (pollIds.has(docSnap.id)) continue;
     pollIds.add(docSnap.id);
     try {
-      const res = await syncOrderWithEwity(docSnap.id, 'scheduler_poll');
+      const res = await syncFn(docSnap.id, 'scheduler_poll');
       polled += 1;
       if (res.changed) changed += 1;
-    } catch {
+    } catch (err) {
       polled += 1;
+      console.warn(
+        `[EwityOrderService] Poll warning for order ${docSnap.id}:`,
+        err instanceof Error ? err.message : err
+      );
     }
   }
 
