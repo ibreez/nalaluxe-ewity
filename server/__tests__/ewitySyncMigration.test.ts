@@ -120,8 +120,26 @@ async function startMigrationHarness(options: HarnessOptions = {}) {
     ) => Promise<Record<string, unknown>>;
   } = {};
 
+  const receivedRequests: Array<{
+    method: string;
+    path: string;
+    actorUid: string | undefined;
+    actorEmail: string | undefined;
+    hasBearerAuth: boolean;
+  }> = [];
+
   const internalApp = express();
   internalApp.use(express.json());
+  internalApp.use('/api/internal/ewity', (req, _res, next) => {
+    receivedRequests.push({
+      method: req.method,
+      path: req.path,
+      actorUid: req.header('x-ewity-actor-uid'),
+      actorEmail: req.header('x-ewity-actor-email'),
+      hasBearerAuth: /^Bearer\s+\S+$/i.test(req.header('authorization') || ''),
+    });
+    next();
+  });
   internalApp.use(
     '/api/internal/ewity',
     createEwityInternalRouter({
@@ -312,6 +330,7 @@ async function startMigrationHarness(options: HarnessOptions = {}) {
     internalBaseUrl: internal.baseUrl,
     auditLogs,
     capturedCalls,
+    receivedRequests,
     setOverrides(overrides: typeof nextOverrides) {
       nextOverrides = overrides;
     },
@@ -775,5 +794,63 @@ test('12. Customer checkout/payment routes remain intact and mode resolution avo
     else process.env.EWITY_SYNC_MODE = prevMode;
     if (prevUrl === undefined) delete process.env.EWITY_SYNC_SERVICE_URL;
     else process.env.EWITY_SYNC_SERVICE_URL = prevUrl;
+  }
+});
+
+test('13. Read-only GET /api/admin/integrations/ewity/status proxies payload and forwards admin actor', async () => {
+  const harness = await startMigrationHarness();
+  try {
+    const res = await fetch(`${harness.adminBaseUrl}/api/admin/integrations/ewity/status`, {
+      headers: { Authorization: 'Bearer admin-token' },
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.config.configured, true);
+    assert.equal(body.config.hasToken, true);
+    assert.equal(body.config.selectedLocationId, 'loc_123');
+    assert.equal(body.config.selectedLocationName, 'Flagship Online');
+    assert.equal(body.config.schedulerEnabled, false);
+    assert.equal(body.status.lastSyncStatus, 'completed');
+    assert.equal(body.status.totalSyncedProducts, 11);
+    assert.deepEqual(body.status.lastCounts, {
+      fetched: 11,
+      created: 0,
+      updated: 11,
+      deactivated: 0,
+      failed: 0,
+    });
+    assert.equal(harness.receivedRequests.length, 1);
+    assert.deepEqual(harness.receivedRequests[0], {
+      method: 'GET',
+      path: '/status',
+      actorUid: 'admin_uid_1',
+      actorEmail: 'admin@nalaluxe.test',
+      hasBearerAuth: true,
+    });
+  } finally {
+    await harness.close();
+  }
+});
+
+test('14. Read-only GET /api/admin/integrations/ewity/stores proxies store list and forwards admin actor', async () => {
+  const harness = await startMigrationHarness();
+  try {
+    const res = await fetch(`${harness.adminBaseUrl}/api/admin/integrations/ewity/stores`, {
+      headers: { Authorization: 'Bearer admin-token' },
+    });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.equal(body.connected, true);
+    assert.deepEqual(body.stores, [{ id: 'loc_123', name: 'Flagship Online' }]);
+    assert.equal(harness.receivedRequests.length, 1);
+    assert.deepEqual(harness.receivedRequests[0], {
+      method: 'GET',
+      path: '/stores',
+      actorUid: 'admin_uid_1',
+      actorEmail: 'admin@nalaluxe.test',
+      hasBearerAuth: true,
+    });
+  } finally {
+    await harness.close();
   }
 });

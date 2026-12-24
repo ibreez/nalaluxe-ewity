@@ -1,3 +1,5 @@
+import { getEwitySyncMode, redactSensitiveText } from './ewitySyncProxyClient.js';
+
 export interface EwityConfig {
   baseUrl: string;
   token: string;
@@ -436,6 +438,13 @@ export class EwityClient {
     endpointPath: string,
     options: EwityRequestOptions = {}
   ): Promise<T> {
+    if (getEwitySyncMode() === 'proxy') {
+      throw new EwityApiError(
+        'Direct Ewity API calls are disabled in proxy mode; route requests through ewity-sync.',
+        503
+      );
+    }
+
     const cfg = this.assertConfigured({
       requireLocationId: options.requireLocationId,
       overrideLocationId: options.overrideLocationId,
@@ -499,7 +508,8 @@ export class EwityClient {
           return payload as T;
         }
 
-        const detail = extractEwityErrorDetail(payload);
+        const rawDetail = extractEwityErrorDetail(payload);
+        const detail = rawDetail ? redactSensitiveText(rawDetail) : null;
         const apiErr = new EwityApiError(
           detail
             ? `Ewity API ${method} ${cleanPath} failed with HTTP ${res.status}: ${detail}`
@@ -509,13 +519,9 @@ export class EwityClient {
         );
 
         if (!apiErr.retryable || attempt === maxRetries) {
-          console.error('[EwityClient] Request failed', {
-            method,
-            path: cleanPath,
-            status: res.status,
-            attempt: attempt + 1,
-            detail: detail || undefined,
-          });
+          console.warn(
+            `[EwityClient] Request failed: ${method} ${cleanPath} status=${res.status} attempt=${attempt + 1}${detail ? ` detail=${JSON.stringify(detail)}` : ''}`
+          );
           throw apiErr;
         }
 

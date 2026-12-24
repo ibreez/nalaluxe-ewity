@@ -4,7 +4,7 @@ import type { Firestore } from 'firebase-admin/firestore';
 
 import { validateCartAuthoritative } from '../ewityOrderService.js';
 import { getAdminOverview } from '../adminOverviewService.js';
-import type { EwityConfigStatus } from '../ewityClient.js';
+import { EwityApiError, EwityClient, type EwityConfigStatus } from '../ewityClient.js';
 import type { PaymentProviderConfigStatus } from '../payments/types.js';
 
 interface MockDocRecord {
@@ -566,4 +566,62 @@ test('8. Owner mode Admin Overview retains actual local Ewity configuration stat
   assert.equal(overview.integrations.ewity.webhookConfigured, true);
   assert.equal(overview.integrations.ewity.lastSyncStatus, 'completed');
   assert.equal(overview.integrations.ewity.failedOrdersCount, 1);
+});
+
+test('9. EwityClient blocks direct requests in proxy mode and redacts secret tokens in error messages', async () => {
+  const prevMode = process.env.EWITY_SYNC_MODE;
+  const prevToken = process.env.EWITY_PLATFORM_TOKEN;
+  const prevLoc = process.env.EWITY_ONLINE_LOCATION_ID;
+  const prevFetch = globalThis.fetch;
+  const fakeSecret = 'ewity_secret_leak_test_value_12345';
+  let fetchCalled = false;
+
+  try {
+    process.env.EWITY_PLATFORM_TOKEN = fakeSecret;
+    process.env.EWITY_ONLINE_LOCATION_ID = 'loc_1';
+    globalThis.fetch = (async () => {
+      fetchCalled = true;
+      return new Response(
+        JSON.stringify({ message: `Unauthorized token ${fakeSecret}` }),
+        { status: 401, headers: { 'content-type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const client = new EwityClient();
+
+    // Proxy mode must fail fast without calling fetch
+    process.env.EWITY_SYNC_MODE = 'proxy';
+    await assert.rejects(
+      () => client.request('/stores', { method: 'GET', requireLocationId: false, maxRetries: 0 }),
+      (err: unknown) => {
+        assert.ok(err instanceof EwityApiError);
+        assert.equal(err.status, 503);
+        assert.ok(err.message.includes('proxy mode'));
+        return true;
+      }
+    );
+    assert.equal(fetchCalled, false);
+
+    // Owner mode calls fetch and redacts leaked secret in EwityApiError.message
+    process.env.EWITY_SYNC_MODE = 'owner';
+    await assert.rejects(
+      () => client.request('/stores', { method: 'GET', requireLocationId: false, maxRetries: 0 }),
+      (err: unknown) => {
+        assert.ok(err instanceof EwityApiError);
+        assert.equal(err.status, 401);
+        assert.ok(!err.message.includes(fakeSecret));
+        assert.ok(err.message.includes('[REDACTED]'));
+        return true;
+      }
+    );
+    assert.equal(fetchCalled, true);
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevMode === undefined) delete process.env.EWITY_SYNC_MODE;
+    else process.env.EWITY_SYNC_MODE = prevMode;
+    if (prevToken === undefined) delete process.env.EWITY_PLATFORM_TOKEN;
+    else process.env.EWITY_PLATFORM_TOKEN = prevToken;
+    if (prevLoc === undefined) delete process.env.EWITY_ONLINE_LOCATION_ID;
+    else process.env.EWITY_ONLINE_LOCATION_ID = prevLoc;
+  }
 });
