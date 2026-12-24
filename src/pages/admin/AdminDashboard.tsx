@@ -115,6 +115,9 @@ interface OverviewData {
       lastSyncStatus: string | null;
       lastSyncAt: string | null;
       failedOrdersCount: number;
+      managedBy?: 'ewity-sync' | 'local';
+      serviceStatus?: 'available' | 'unavailable';
+      statusMessage?: string | null;
     };
     bml: {
       configured: boolean;
@@ -571,10 +574,23 @@ export default function AdminDashboard() {
                   </h2>
                   <span
                     className={`text-xs font-semibold ${
-                      data.integrations.ewity.configured ? 'text-emerald-700' : 'text-amber-700'
+                      data.integrations.ewity.managedBy === 'ewity-sync' &&
+                      data.integrations.ewity.serviceStatus === 'unavailable'
+                        ? 'text-amber-700'
+                        : data.integrations.ewity.configured
+                        ? 'text-emerald-700'
+                        : 'text-amber-700'
                     }`}
                   >
-                    {data.integrations.ewity.configured ? 'Configured' : 'Awaiting credentials'}
+                    {data.integrations.ewity.managedBy === 'ewity-sync'
+                      ? data.integrations.ewity.serviceStatus === 'unavailable'
+                        ? 'ewity-sync unavailable'
+                        : data.integrations.ewity.configured
+                        ? 'Connected via ewity-sync'
+                        : 'Awaiting setup (ewity-sync)'
+                      : data.integrations.ewity.configured
+                      ? 'Configured'
+                      : 'Awaiting credentials'}
                   </span>
                 </div>
                 <p className="text-xs text-zinc-500 leading-relaxed">
@@ -588,6 +604,12 @@ export default function AdminDashboard() {
                     ? ` · ${formatDateTime(data.integrations.ewity.lastSyncAt)}`
                     : ''}
                 </p>
+                {data.integrations.ewity.managedBy === 'ewity-sync' &&
+                  data.integrations.ewity.statusMessage && (
+                    <p className="text-[11px] text-zinc-400 mt-1">
+                      {data.integrations.ewity.statusMessage}
+                    </p>
+                  )}
               </div>
               <Link
                 to="/admin/integrations/ewity"

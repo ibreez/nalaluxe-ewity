@@ -12,6 +12,7 @@ import {
   isEwityOrderAcceptedOrProgressed,
 } from './ewityClient.js';
 import { getEffectiveOnlineLocationId } from './ewityCatalogueSyncService.js';
+import { EwitySyncMode, getEwitySyncMode } from './ewitySyncProxyClient.js';
 import {
   escapeMarkdownV2,
   sendServerTelegramMessage,
@@ -367,15 +368,26 @@ async function sendStatusNotificationIfConfigured(
   }
 }
 
+export interface ValidateCartDeps {
+  db?: typeof adminDb;
+  getSyncModeFn?: () => EwitySyncMode;
+  getLocationIdFn?: () => Promise<string | null>;
+  getConfigStatusFn?: typeof getEwityConfigStatus;
+  validateCartFn?: typeof ewityClient.validateCart;
+}
+
 /**
  * Authoritative pre-checkout cart validation.
- * - Uses Ewity POST /validate when credentials + location + Ewity variant IDs are available.
- * - Otherwise validates authoritatively against Firestore products/variants/stock/prices.
+ * - In `proxy` mode (NalaLuxe storefront), ALWAYS validates against Firestore products,
+ *   variants, stock, and prices — never calls Ewity directly or treats local credentials as valid.
+ * - In `owner` and `standalone` modes, uses Ewity POST /validate when credentials + location +
+ *   Ewity variant IDs are available; otherwise validates authoritatively against Firestore.
  * - Never fabricates mock Ewity API responses.
  */
 export async function validateCartAuthoritative(
   items: ValidateCartItemInput[],
-  fulfilmentType: 'delivery' | 'pickup' = 'delivery'
+  fulfilmentType: 'delivery' | 'pickup' = 'delivery',
+  deps?: ValidateCartDeps
 ): Promise<CartValidationOutput> {
   if (!Array.isArray(items) || items.length === 0 || items.length > 100) {
     return {
@@ -391,8 +403,16 @@ export async function validateCartAuthoritative(
     };
   }
 
-  const locationId = await getEffectiveOnlineLocationId();
-  const cfgStatus = getEwityConfigStatus(locationId);
+  const db = deps?.db || adminDb;
+  const syncMode = (deps?.getSyncModeFn || getEwitySyncMode)();
+  const isProxyMode = syncMode === 'proxy';
+
+  let locationId: string | null = null;
+  let cfgStatus: { configured: boolean } = { configured: false };
+  if (!isProxyMode) {
+    locationId = await (deps?.getLocationIdFn || getEffectiveOnlineLocationId)();
+    cfgStatus = (deps?.getConfigStatusFn || getEwityConfigStatus)(locationId);
+  }
 
   const lines: CartValidationLineOutput[] = [];
   const errors: string[] = [];
@@ -403,7 +423,7 @@ export async function validateCartAuthoritative(
   let allMappedToEwity = true;
 
   for (const item of items) {
-    const productSnap = await adminDb.collection('products').doc(item.productId).get();
+    const productSnap = await db.collection('products').doc(item.productId).get();
     if (!productSnap.exists) {
       errors.push(`A product in your bag is no longer available.`);
       lines.push({
@@ -521,12 +541,13 @@ export async function validateCartAuthoritative(
     });
   }
 
-  // If Ewity is configured and all cart lines are mapped to Ewity variant IDs,
+  // If not in proxy mode and Ewity is configured with all lines mapped to Ewity variant IDs,
   // validate authoritatively against POST /validate.
-  if (cfgStatus.configured && allMappedToEwity && ewityLines.length > 0) {
+  if (!isProxyMode && cfgStatus.configured && allMappedToEwity && ewityLines.length > 0) {
     try {
-      const ewityRes = await ewityClient.validateCart({
-        online_location_id: locationId,
+      const validateCartFn = deps?.validateCartFn || ewityClient.validateCart.bind(ewityClient);
+      const ewityRes = await validateCartFn({
+        online_location_id: locationId || '',
         fulfilment_type: fulfilmentType,
         lines: ewityLines,
       });
@@ -639,7 +660,7 @@ export async function validateCartAuthoritative(
   return {
     ok: !hasBlocking,
     source: 'firestore',
-    ewityConfigured: cfgStatus.configured,
+    ewityConfigured: isProxyMode ? false : cfgStatus.configured,
     blocking: hasBlocking,
     subtotal: roundedSubtotal,
     taxTotal: null,

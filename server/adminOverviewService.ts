@@ -1,9 +1,163 @@
 import { adminDb } from './firebaseAdmin.js';
 import { getEwityConfigStatus } from './ewityClient.js';
+import {
+  EwitySyncMode,
+  ewitySyncProxyClient,
+  getEwitySyncMode,
+  redactSensitiveText,
+} from './ewitySyncProxyClient.js';
+import type { EwityActorContext } from './ewitySyncAuth.js';
 import { getAllProviderConfigStatuses } from './payments/paymentService.js';
 import { PHASE4_MIGRATIONS } from './db/migrations.js';
 
 export type OverviewRangeDays = 7 | 30 | 90;
+
+export interface AdminOverviewDeps {
+  db?: typeof adminDb;
+  getSyncModeFn?: () => EwitySyncMode;
+  getLocalConfigStatusFn?: typeof getEwityConfigStatus;
+  getOwnerStatusFn?: (actor?: EwityActorContext) => Promise<Record<string, unknown>>;
+  getPaymentProviderConfigsFn?: typeof getAllProviderConfigStatuses;
+  ownerStatusTimeoutMs?: number;
+}
+
+export interface AdminOverviewOptions {
+  actor?: EwityActorContext;
+  deps?: AdminOverviewDeps;
+}
+
+const DEFAULT_OWNER_STATUS_TIMEOUT_MS = 5_000;
+
+interface OverviewEwityIntegrationStatus {
+  configured: boolean;
+  hasToken: boolean;
+  hasLocationId: boolean;
+  webhookConfigured: boolean;
+  lastSyncStatus: string | null;
+  lastSyncAt: string | null;
+  failedOrdersCount: number;
+  managedBy: 'ewity-sync' | 'local';
+  serviceStatus: 'available' | 'unavailable';
+  statusMessage: string | null;
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      const err = new Error('ewity-sync status check timed out.');
+      err.name = 'TimeoutError';
+      reject(err);
+    }, timeoutMs);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+async function resolveOverviewEwityStatus(params: {
+  syncMode: EwitySyncMode;
+  localLastSyncStatus: string | null;
+  localLastSyncAt: string | null;
+  failedOrdersCount: number;
+  actor?: EwityActorContext;
+  getLocalConfigStatusFn: typeof getEwityConfigStatus;
+  getOwnerStatusFn: (actor?: EwityActorContext) => Promise<Record<string, unknown>>;
+  timeoutMs: number;
+}): Promise<OverviewEwityIntegrationStatus> {
+  if (params.syncMode === 'proxy') {
+    try {
+      const rawState = await withTimeout(
+        params.getOwnerStatusFn(params.actor),
+        params.timeoutMs
+      );
+      const ownerConfig =
+        rawState?.config && typeof rawState.config === 'object'
+          ? (rawState.config as Record<string, unknown>)
+          : {};
+      const ownerStatus =
+        rawState?.status && typeof rawState.status === 'object'
+          ? (rawState.status as Record<string, unknown>)
+          : {};
+      const hasConfigPayload =
+        Object.keys(ownerConfig).length > 0 && typeof ownerConfig.configured === 'boolean';
+
+      if (!hasConfigPayload) {
+        return {
+          configured: false,
+          hasToken: false,
+          hasLocationId: false,
+          webhookConfigured: false,
+          lastSyncStatus: params.localLastSyncStatus,
+          lastSyncAt: params.localLastSyncAt,
+          failedOrdersCount: params.failedOrdersCount,
+          managedBy: 'ewity-sync',
+          serviceStatus: 'unavailable',
+          statusMessage:
+            'Managed by ewity-sync service (owner status response unavailable).',
+        };
+      }
+
+      const configured = Boolean(ownerConfig.configured);
+      return {
+        configured,
+        hasToken: Boolean(ownerConfig.hasToken),
+        hasLocationId: Boolean(ownerConfig.hasOnlineLocationId || ownerConfig.selectedLocationId),
+        webhookConfigured: Boolean(ownerConfig.webhookConfigured),
+        lastSyncStatus:
+          typeof ownerStatus.lastSyncStatus === 'string'
+            ? ownerStatus.lastSyncStatus
+            : params.localLastSyncStatus,
+        lastSyncAt:
+          typeof ownerStatus.lastSuccessAt === 'string'
+            ? ownerStatus.lastSuccessAt
+            : params.localLastSyncAt,
+        failedOrdersCount: params.failedOrdersCount,
+        managedBy: 'ewity-sync',
+        serviceStatus: 'available',
+        statusMessage: configured
+          ? 'Managed by ewity-sync service.'
+          : 'Managed by ewity-sync service (awaiting configuration).',
+      };
+    } catch (err) {
+      const safeDetail = err instanceof Error ? redactSensitiveText(err.message) : '';
+      return {
+        configured: false,
+        hasToken: false,
+        hasLocationId: false,
+        webhookConfigured: false,
+        lastSyncStatus: params.localLastSyncStatus,
+        lastSyncAt: params.localLastSyncAt,
+        failedOrdersCount: params.failedOrdersCount,
+        managedBy: 'ewity-sync',
+        serviceStatus: 'unavailable',
+        statusMessage: safeDetail
+          ? 'Managed by ewity-sync service (live status temporarily unavailable).'
+          : 'Managed by ewity-sync service (status unavailable).',
+      };
+    }
+  }
+
+  const ewityCfg = params.getLocalConfigStatusFn();
+  return {
+    configured: ewityCfg.configured,
+    hasToken: ewityCfg.hasToken,
+    hasLocationId: ewityCfg.hasOnlineLocationId,
+    webhookConfigured: ewityCfg.webhookConfigured,
+    lastSyncStatus: params.localLastSyncStatus,
+    lastSyncAt: params.localLastSyncAt,
+    failedOrdersCount: params.failedOrdersCount,
+    managedBy: 'local',
+    serviceStatus: 'available',
+    statusMessage: null,
+  };
+}
 
 function toDate(value: unknown): Date | null {
   if (!value) return null;
@@ -57,9 +211,21 @@ function findDuplicateCount(values: string[]): number {
  * Computes a complete, live server-side admin dashboard overview directly
  * from existing Firestore collections without mutating any records or exposing secrets.
  */
-export async function getAdminOverview(rawDays: unknown) {
+export async function getAdminOverview(rawDays: unknown, options: AdminOverviewOptions = {}) {
   const days: OverviewRangeDays =
     Number(rawDays) === 30 ? 30 : Number(rawDays) === 90 ? 90 : 7;
+
+  const db = options.deps?.db || adminDb;
+  const syncMode = (options.deps?.getSyncModeFn || getEwitySyncMode)();
+  const getLocalConfigStatusFn =
+    options.deps?.getLocalConfigStatusFn || getEwityConfigStatus;
+  const getOwnerStatusFn =
+    options.deps?.getOwnerStatusFn ||
+    ((actor) => ewitySyncProxyClient.getStatus(actor));
+  const getPaymentProviderConfigsFn =
+    options.deps?.getPaymentProviderConfigsFn || getAllProviderConfigStatuses;
+  const ownerStatusTimeoutMs =
+    options.deps?.ownerStatusTimeoutMs ?? DEFAULT_OWNER_STATUS_TIMEOUT_MS;
 
   const now = new Date();
   const startOfTodayUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
@@ -79,7 +245,7 @@ export async function getAdminOverview(rawDays: unknown) {
     auditLogsSnap,
     paymentConfigs,
   ] = await Promise.all([
-    adminDb
+    db
       .collection('orders')
       .select(
         'orderNumber',
@@ -99,7 +265,7 @@ export async function getAdminOverview(rawDays: unknown) {
         'createdAt'
       )
       .get(),
-    adminDb
+    db
       .collection('payments')
       .select(
         'orderId',
@@ -112,18 +278,18 @@ export async function getAdminOverview(rawDays: unknown) {
         'createdAt'
       )
       .get(),
-    adminDb
+    db
       .collection('products')
       .select('name', 'stock', 'price', 'category', 'images', 'imageUrl', 'ewityProductId', 'syncSource', 'isActive', 'variants')
       .get(),
-    adminDb.collection('categories').count().get(),
-    adminDb.collection('users').select('name', 'email', 'role', 'createdAt').get(),
-    adminDb.collection('schema_migrations').get(),
-    adminDb.collection('unique_constraints').count().get(),
-    adminDb.collection('ewity_sync_logs').orderBy('createdAt', 'desc').limit(1).get(),
-    adminDb.collection('payment_reconciliations').orderBy('createdAt', 'desc').limit(5).get(),
-    adminDb.collection('audit_logs').orderBy('createdAt', 'desc').limit(10).get(),
-    getAllProviderConfigStatuses(),
+    db.collection('categories').count().get(),
+    db.collection('users').select('name', 'email', 'role', 'createdAt').get(),
+    db.collection('schema_migrations').get(),
+    db.collection('unique_constraints').count().get(),
+    db.collection('ewity_sync_logs').orderBy('createdAt', 'desc').limit(1).get(),
+    db.collection('payment_reconciliations').orderBy('createdAt', 'desc').limit(5).get(),
+    db.collection('audit_logs').orderBy('createdAt', 'desc').limit(10).get(),
+    getPaymentProviderConfigsFn(),
   ]);
 
   // --- Orders & Revenue Trend ---
@@ -400,8 +566,18 @@ export async function getAdminOverview(rawDays: unknown) {
     ordersMissingPaymentCount;
 
   // --- Integrations Status (Zero Secrets) ---
-  const ewityCfg = getEwityConfigStatus();
   const lastSyncDoc = ewityLogsSnap.empty ? null : ewityLogsSnap.docs[0].data();
+  const ewityOverviewStatus = await resolveOverviewEwityStatus({
+    syncMode,
+    localLastSyncStatus: lastSyncDoc?.status || null,
+    localLastSyncAt:
+      toDate(lastSyncDoc?.completedAt || lastSyncDoc?.createdAt)?.toISOString() || null,
+    failedOrdersCount: ewityFailedOrders,
+    actor: options.actor,
+    getLocalConfigStatusFn,
+    getOwnerStatusFn,
+    timeoutMs: ownerStatusTimeoutMs,
+  });
   const bmlCfg = paymentConfigs.find((c) => c.providerId === 'bml') || null;
   const codCfg = paymentConfigs.find((c) => c.providerId === 'cod') || null;
 
@@ -460,15 +636,7 @@ export async function getAdminOverview(rawDays: unknown) {
       topCustomers,
     },
     integrations: {
-      ewity: {
-        configured: ewityCfg.configured,
-        hasToken: ewityCfg.hasToken,
-        hasLocationId: ewityCfg.hasOnlineLocationId,
-        webhookConfigured: ewityCfg.webhookConfigured,
-        lastSyncStatus: lastSyncDoc?.status || null,
-        lastSyncAt: toDate(lastSyncDoc?.completedAt || lastSyncDoc?.createdAt)?.toISOString() || null,
-        failedOrdersCount: ewityFailedOrders,
-      },
+      ewity: ewityOverviewStatus,
       bml: {
         configured: Boolean(bmlCfg?.configured),
         enabled: Boolean(bmlCfg?.enabled),

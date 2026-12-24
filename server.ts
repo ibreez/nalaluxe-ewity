@@ -1348,9 +1348,13 @@ async function startServer() {
   // =========================================================================
   // 11. Phase 5 — Admin Overview Dashboard & Audited User Management
   // =========================================================================
-  app.get('/api/admin/overview', requireAdmin, async (req, res) => {
+  app.get('/api/admin/overview', requireAdmin, async (req: AuthenticatedRequest, res) => {
     try {
-      const overview = await getAdminOverview(req.query.days);
+      const overview = await getAdminOverview(req.query.days, {
+        actor: req.authUser
+          ? { uid: req.authUser.uid, email: req.authUser.email }
+          : undefined,
+      });
       res.json(overview);
     } catch (err) {
       const formatted = formatAdminFirestoreError(err);
