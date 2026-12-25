@@ -372,6 +372,218 @@ function flattenEwityCatalogueItems(
   return collected;
 }
 
+type PaginationScalarSummary = number | boolean | 'present' | 'empty' | 'null';
+
+export interface EwityCatalogueResponseShape {
+  topLevelKeys: string[];
+  dataType: 'array' | 'object' | 'null' | 'other';
+  dataKeys: string[];
+  dataArrayLength: number | null;
+  categoryCount: number | null;
+  productCount: number | null;
+  flattenedItemCount: number;
+  paginationCandidates: Array<{
+    path: string;
+    type: 'array' | 'object' | 'null' | 'other';
+    fields?: Record<string, PaginationScalarSummary>;
+  }>;
+  topLevelScalarPagination: Record<string, PaginationScalarSummary>;
+  paginationHeaders: Record<
+    string,
+    number | 'present' | { present: true; hasRelNext: boolean; hasRelLast: boolean }
+  >;
+}
+
+const PAGINATION_CONTAINER_KEYS = [
+  'pagination',
+  'meta',
+  'paging',
+  'cursor',
+  'page_info',
+  'pageInfo',
+  'links',
+] as const;
+
+const PAGINATION_SCALAR_KEYS = new Set<string>([
+  'total',
+  'totalCount',
+  'total_items',
+  'pageSize',
+  'page_size',
+  'per_page',
+  'perPage',
+  'limit',
+  'current',
+  'currentPage',
+  'current_page',
+  'page',
+  'lastPage',
+  'last_page',
+  'totalPages',
+  'total_pages',
+  'hasMore',
+  'has_more',
+  'nextPage',
+  'next_page',
+  'next_page_url',
+]);
+
+const PAGINATION_HEADER_ALLOWLIST = [
+  'x-total-count',
+  'x-total',
+  'x-total-pages',
+  'x-page',
+  'x-per-page',
+  'x-next-page',
+  'x-pagination-total',
+  'x-pagination-page',
+  'x-pagination-pages',
+  'x-pagination-per-page',
+  'x-pagination',
+] as const;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function summarizePaginationScalar(value: unknown): PaginationScalarSummary | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'boolean') return value;
+  if (value === null) return 'null';
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (!trimmed) return 'empty';
+    if (trimmed.toLowerCase() === 'null') return 'null';
+    return 'present';
+  }
+  return undefined;
+}
+
+function extractAllowlistedPaginationFields(
+  obj: Record<string, unknown>
+): Record<string, PaginationScalarSummary> {
+  const fields: Record<string, PaginationScalarSummary> = {};
+  for (const key of Object.keys(obj).sort()) {
+    if (!PAGINATION_SCALAR_KEYS.has(key)) continue;
+    const summary = summarizePaginationScalar(obj[key]);
+    if (summary !== undefined) {
+      fields[key] = summary;
+    }
+  }
+  return fields;
+}
+
+/**
+ * Produces a strictly sanitized, secret-free structural summary of an Ewity catalogue
+ * HTTP response so pagination metadata can be diagnosed without logging payload data,
+ * tokens, URLs, product attributes, or arbitrary header values.
+ */
+export function inspectEwityCatalogueResponseShape(
+  payload: unknown,
+  headers: Headers | null | undefined,
+  flattenedItemCount: number
+): EwityCatalogueResponseShape {
+  const root = isPlainRecord(payload) ? payload : null;
+  const topLevelKeys = root ? Object.keys(root).sort().slice(0, 25) : [];
+
+  const dataVal = root ? root.data : undefined;
+  let dataType: EwityCatalogueResponseShape['dataType'] = 'other';
+  if (dataVal === null) dataType = 'null';
+  else if (Array.isArray(dataVal)) dataType = 'array';
+  else if (isPlainRecord(dataVal)) dataType = 'object';
+
+  const dataObj = dataType === 'object' ? (dataVal as Record<string, unknown>) : null;
+  const dataKeys = dataObj ? Object.keys(dataObj).sort().slice(0, 25) : [];
+  const dataArrayLength = Array.isArray(dataVal) ? dataVal.length : null;
+
+  const categoryCount =
+    dataObj && Array.isArray(dataObj.categories)
+      ? dataObj.categories.length
+      : root && Array.isArray(root.categories)
+        ? root.categories.length
+        : null;
+
+  const productCount =
+    dataObj && Array.isArray(dataObj.products)
+      ? dataObj.products.length
+      : root && Array.isArray(root.products)
+        ? root.products.length
+        : null;
+
+  const paginationCandidates: EwityCatalogueResponseShape['paginationCandidates'] = [];
+  const inspectCandidateContainer = (container: Record<string, unknown> | null, prefix: string) => {
+    if (!container) return;
+    for (const key of PAGINATION_CONTAINER_KEYS) {
+      if (!(key in container) || container[key] === undefined) continue;
+      const val = container[key];
+      const path = prefix ? `${prefix}.${key}` : key;
+      if (val === null) {
+        paginationCandidates.push({ path, type: 'null' });
+      } else if (Array.isArray(val)) {
+        paginationCandidates.push({ path, type: 'array' });
+      } else if (isPlainRecord(val)) {
+        paginationCandidates.push({
+          path,
+          type: 'object',
+          fields: extractAllowlistedPaginationFields(val),
+        });
+      } else {
+        paginationCandidates.push({ path, type: 'other' });
+      }
+    }
+  };
+
+  inspectCandidateContainer(root, '');
+  inspectCandidateContainer(dataObj, 'data');
+
+  const topLevelScalarPagination = root ? extractAllowlistedPaginationFields(root) : {};
+
+  const paginationHeaders: EwityCatalogueResponseShape['paginationHeaders'] = {};
+  if (headers) {
+    const headerEntries: Array<
+      [string, number | 'present' | { present: true; hasRelNext: boolean; hasRelLast: boolean }]
+    > = [];
+
+    const linkValue = headers.get('link');
+    if (linkValue !== null && linkValue.trim().length > 0) {
+      headerEntries.push([
+        'link',
+        {
+          present: true,
+          hasRelNext: /rel\s*=\s*"?next"?/i.test(linkValue),
+          hasRelLast: /rel\s*=\s*"?last"?/i.test(linkValue),
+        },
+      ]);
+    }
+
+    for (const name of PAGINATION_HEADER_ALLOWLIST) {
+      const value = headers.get(name);
+      if (value === null) continue;
+      const trimmed = value.trim();
+      if (!trimmed) continue;
+      headerEntries.push([name, /^\d+$/.test(trimmed) ? Number(trimmed) : 'present']);
+    }
+
+    headerEntries.sort(([a], [b]) => a.localeCompare(b));
+    for (const [k, v] of headerEntries) {
+      paginationHeaders[k] = v;
+    }
+  }
+
+  return {
+    topLevelKeys,
+    dataType,
+    dataKeys,
+    dataArrayLength,
+    categoryCount,
+    productCount,
+    flattenedItemCount,
+    paginationCandidates,
+    topLevelScalarPagination,
+    paginationHeaders,
+  };
+}
+
 export interface EwityOnlineLocation {
   id?: string | number;
   online_location_id?: string | number;
@@ -438,6 +650,14 @@ export class EwityClient {
     endpointPath: string,
     options: EwityRequestOptions = {}
   ): Promise<T> {
+    const { payload } = await this.requestWithMeta<T>(endpointPath, options);
+    return payload;
+  }
+
+  private async requestWithMeta<T>(
+    endpointPath: string,
+    options: EwityRequestOptions = {}
+  ): Promise<{ payload: T; headers: Headers }> {
     if (getEwitySyncMode() === 'proxy') {
       throw new EwityApiError(
         'Direct Ewity API calls are disabled in proxy mode; route requests through ewity-sync.',
@@ -505,7 +725,7 @@ export class EwityClient {
           : await res.text().catch(() => null);
 
         if (res.ok) {
-          return payload as T;
+          return { payload: payload as T, headers: res.headers };
         }
 
         const rawDetail = extractEwityErrorDetail(payload);
@@ -603,7 +823,7 @@ export class EwityClient {
     pageSize: number = 100
   ): Promise<EwityPaginatedResponse<Record<string, unknown>>> {
     const safeLocationId = encodeURIComponent(locationId);
-    const res = await this.request<
+    const { payload: res, headers } = await this.requestWithMeta<
       EwityPaginatedResponse<Record<string, unknown>>
     >(`/locations/${safeLocationId}/catalogue`, {
       method: 'GET',
@@ -613,6 +833,12 @@ export class EwityClient {
     });
 
     const items = flattenEwityCatalogueItems(res);
+    const shape = inspectEwityCatalogueResponseShape(res, headers, items.length);
+    console.info(
+      '[EwityClient] Catalogue response shape',
+      JSON.stringify({ locationId, page, ...shape })
+    );
+
     const pagination =
       res && typeof res === 'object' && !Array.isArray(res) && res.pagination
         ? res.pagination
