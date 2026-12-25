@@ -584,6 +584,293 @@ export function inspectEwityCatalogueResponseShape(
   };
 }
 
+export const EWITY_FULL_CATALOGUE_ENDPOINT_PATTERN =
+  /^\/platform-v1\/locations\/[^/]+\/catalogue$/;
+
+export function isEwityFullCatalogueEndpointPath(pathname: string): boolean {
+  const normalized = pathname.trim().replace(/\/+$/, '');
+  return EWITY_FULL_CATALOGUE_ENDPOINT_PATTERN.test(normalized);
+}
+
+export interface EwityFullCatalogueValidation {
+  endpoint: string;
+  isFullCatalogueEndpoint: true;
+  valid: boolean;
+  malformed: boolean;
+  empty: boolean;
+  categoryCount: number;
+  productCount: number;
+  flattenedItemCount: number;
+  hasPaginationIndicators: boolean;
+  reason?: string;
+}
+
+function toNonEmptyIdentifier(value: unknown): string | null {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return String(value);
+  }
+  return null;
+}
+
+function hasValidProductName(prod: Record<string, unknown>): boolean {
+  const directName = pickNonEmptyString(prod, [
+    'product_name',
+    'name',
+    'full_name',
+    'title',
+    'display_name',
+  ]);
+  if (directName) return true;
+
+  if (Array.isArray(prod.variants) && prod.variants.length > 0 && isPlainRecord(prod.variants[0])) {
+    const variantName = pickNonEmptyString(prod.variants[0], [
+      'product_name',
+      'name',
+      'full_name',
+      'title',
+    ]);
+    if (variantName) return true;
+  }
+  return false;
+}
+
+/**
+ * Validates the documented non-paginated Ewity full-catalogue response for
+ * GET /platform-v1/locations/{locationId}/catalogue:
+ *   { data: { categories: [...], products: [...] } }
+ *
+ * Refuses to establish completeness if pagination metadata/headers are present,
+ * if the endpoint path does not match the documented full-catalogue route,
+ * if any category/product record is structurally invalid, or if the flattened
+ * item count disagrees with the validated unique product records.
+ * Error messages never include raw product, category, token, or customer data.
+ */
+export function validateEwityFullCatalogueResponse(
+  payload: unknown,
+  headers: Headers | null | undefined,
+  flattenedItemCount: number,
+  endpointPathname: string
+): EwityFullCatalogueValidation {
+  const normalizedEndpoint = endpointPathname.trim().replace(/\/+$/, '');
+  const baseFailure = (
+    reason: string,
+    opts?: Partial<EwityFullCatalogueValidation>
+  ): EwityFullCatalogueValidation => ({
+    endpoint: normalizedEndpoint,
+    isFullCatalogueEndpoint: true,
+    valid: false,
+    malformed: opts?.malformed ?? true,
+    empty: opts?.empty ?? true,
+    categoryCount: opts?.categoryCount ?? 0,
+    productCount: opts?.productCount ?? 0,
+    flattenedItemCount,
+    hasPaginationIndicators: opts?.hasPaginationIndicators ?? false,
+    reason,
+  });
+
+  if (!isEwityFullCatalogueEndpointPath(normalizedEndpoint)) {
+    return baseFailure(
+      'Endpoint is not the documented full-catalogue endpoint; pagination validation is required.',
+      { malformed: false }
+    );
+  }
+
+  if (!isPlainRecord(payload)) {
+    return baseFailure('Malformed full-catalogue response: expected an object payload.');
+  }
+
+  if (payload.success === false) {
+    return baseFailure(
+      'Full-catalogue response reported success=false; skipping product deactivation.'
+    );
+  }
+
+  const shape = inspectEwityCatalogueResponseShape(payload, headers, flattenedItemCount);
+  const hasPaginationIndicators =
+    shape.paginationCandidates.length > 0 ||
+    Object.keys(shape.topLevelScalarPagination).length > 0 ||
+    Object.keys(shape.paginationHeaders).length > 0 ||
+    (payload.pagination !== undefined && payload.pagination !== null);
+
+  if (hasPaginationIndicators) {
+    return baseFailure(
+      'Pagination metadata or headers detected on full-catalogue endpoint; falling back to strict pagination validation.',
+      { malformed: false, empty: flattenedItemCount === 0, hasPaginationIndicators: true }
+    );
+  }
+
+  if (!isPlainRecord(payload.data)) {
+    return baseFailure(
+      'Malformed full-catalogue response: expected data to be a plain object.'
+    );
+  }
+
+  const dataObj = payload.data;
+  if (!Array.isArray(dataObj.categories)) {
+    return baseFailure(
+      'Malformed full-catalogue response: missing or invalid data.categories array.'
+    );
+  }
+
+  if (!Array.isArray(dataObj.products)) {
+    return baseFailure(
+      'Malformed full-catalogue response: missing or invalid data.products array.'
+    );
+  }
+
+  if (dataObj.items !== undefined && dataObj.items !== null && !Array.isArray(dataObj.items)) {
+    return baseFailure(
+      'Malformed full-catalogue response: invalid data.items field (expected array).'
+    );
+  }
+
+  let categoryCount = 0;
+  const uniqueProductIds = new Set<string>();
+  const topLevelProductIds = new Set<string>();
+
+  const validateProductEntry = (
+    entry: unknown,
+    index: number,
+    scope: 'data.products' | 'data.items' | 'category'
+  ): string | null => {
+    if (!isPlainRecord(entry)) {
+      return `Invalid product entry in ${scope} at index ${index}: expected an object.`;
+    }
+    const productId = toNonEmptyIdentifier(entry.id ?? entry.product_id);
+    if (!productId) {
+      return `Invalid product entry in ${scope} at index ${index}: missing non-empty id.`;
+    }
+    if (entry.variants !== undefined && entry.variants !== null) {
+      if (!Array.isArray(entry.variants)) {
+        return `Invalid product entry in ${scope} at index ${index}: variants must be an array.`;
+      }
+      for (let vIdx = 0; vIdx < entry.variants.length; vIdx++) {
+        if (!isPlainRecord(entry.variants[vIdx])) {
+          return `Invalid product entry in ${scope} at index ${index}: variant at index ${vIdx} must be an object.`;
+        }
+      }
+    }
+    if (!hasValidProductName(entry)) {
+      return `Invalid product entry in ${scope} at index ${index}: missing non-empty product name.`;
+    }
+    if (scope === 'data.products') {
+      if (topLevelProductIds.has(productId)) {
+        return `Invalid full-catalogue response: duplicate product id detected at index ${index}.`;
+      }
+      topLevelProductIds.add(productId);
+    }
+    uniqueProductIds.add(productId);
+    return null;
+  };
+
+  const validateCategoryList = (
+    categories: unknown[],
+    depth: number = 0
+  ): string | null => {
+    if (depth > 20) {
+      return 'Malformed full-catalogue response: category nesting exceeded maximum depth.';
+    }
+    for (let i = 0; i < categories.length; i++) {
+      const cat = categories[i];
+      if (!isPlainRecord(cat)) {
+        return `Invalid category entry at index ${i}: expected an object.`;
+      }
+      const catId = toNonEmptyIdentifier(cat.id ?? cat.category_id);
+      const catName = pickNonEmptyString(cat, [
+        'name',
+        'title',
+        'category_name',
+        'display_name',
+        'label',
+      ]);
+      if (!catId || !catName) {
+        return `Invalid category entry at index ${i}: missing non-empty id or name.`;
+      }
+      categoryCount += 1;
+
+      for (const productKey of ['products', 'items'] as const) {
+        const nestedProducts = cat[productKey];
+        if (nestedProducts !== undefined && nestedProducts !== null) {
+          if (!Array.isArray(nestedProducts)) {
+            return `Invalid category entry at index ${i}: ${productKey} must be an array.`;
+          }
+          for (let pIdx = 0; pIdx < nestedProducts.length; pIdx++) {
+            const err = validateProductEntry(nestedProducts[pIdx], pIdx, 'category');
+            if (err) return err;
+          }
+        }
+      }
+
+      for (const childKey of ['subcategories', 'children', 'categories'] as const) {
+        const nestedCats = cat[childKey];
+        if (nestedCats !== undefined && nestedCats !== null) {
+          if (!Array.isArray(nestedCats)) {
+            return `Invalid category entry at index ${i}: ${childKey} must be an array.`;
+          }
+          const err = validateCategoryList(nestedCats, depth + 1);
+          if (err) return err;
+        }
+      }
+    }
+    return null;
+  };
+
+  for (let i = 0; i < dataObj.products.length; i++) {
+    const err = validateProductEntry(dataObj.products[i], i, 'data.products');
+    if (err) {
+      return baseFailure(err, { empty: dataObj.products.length === 0 });
+    }
+  }
+
+  if (Array.isArray(dataObj.items)) {
+    for (let i = 0; i < dataObj.items.length; i++) {
+      const err = validateProductEntry(dataObj.items[i], i, 'data.items');
+      if (err) {
+        return baseFailure(err, { empty: uniqueProductIds.size === 0 });
+      }
+    }
+  }
+
+  const categoryErr = validateCategoryList(dataObj.categories);
+  if (categoryErr) {
+    return baseFailure(categoryErr, {
+      categoryCount,
+      productCount: uniqueProductIds.size,
+      empty: uniqueProductIds.size === 0,
+    });
+  }
+
+  if (
+    flattenedItemCount !== uniqueProductIds.size ||
+    dataObj.products.length > flattenedItemCount
+  ) {
+    return baseFailure(
+      `Full-catalogue product count mismatch: validated ${uniqueProductIds.size} unique product(s) but flattened ${flattenedItemCount}. Skipping product deactivation.`,
+      {
+        categoryCount,
+        productCount: uniqueProductIds.size,
+        empty: uniqueProductIds.size === 0,
+      }
+    );
+  }
+
+  return {
+    endpoint: normalizedEndpoint,
+    isFullCatalogueEndpoint: true,
+    valid: true,
+    malformed: false,
+    empty: uniqueProductIds.size === 0,
+    categoryCount,
+    productCount: uniqueProductIds.size,
+    flattenedItemCount,
+    hasPaginationIndicators: false,
+  };
+}
+
 export interface EwityOnlineLocation {
   id?: string | number;
   online_location_id?: string | number;
@@ -610,6 +897,7 @@ export interface EwityPaginatedResponse<T> {
     current?: number;
     lastPage?: number;
   };
+  fullCatalogueValidation?: EwityFullCatalogueValidation;
   [key: string]: unknown;
 }
 
@@ -657,7 +945,7 @@ export class EwityClient {
   private async requestWithMeta<T>(
     endpointPath: string,
     options: EwityRequestOptions = {}
-  ): Promise<{ payload: T; headers: Headers }> {
+  ): Promise<{ payload: T; headers: Headers; pathname: string }> {
     if (getEwitySyncMode() === 'proxy') {
       throw new EwityApiError(
         'Direct Ewity API calls are disabled in proxy mode; route requests through ewity-sync.',
@@ -725,7 +1013,7 @@ export class EwityClient {
           : await res.text().catch(() => null);
 
         if (res.ok) {
-          return { payload: payload as T, headers: res.headers };
+          return { payload: payload as T, headers: res.headers, pathname: url.pathname };
         }
 
         const rawDetail = extractEwityErrorDetail(payload);
@@ -823,7 +1111,7 @@ export class EwityClient {
     pageSize: number = 100
   ): Promise<EwityPaginatedResponse<Record<string, unknown>>> {
     const safeLocationId = encodeURIComponent(locationId);
-    const { payload: res, headers } = await this.requestWithMeta<
+    const { payload: res, headers, pathname } = await this.requestWithMeta<
       EwityPaginatedResponse<Record<string, unknown>>
     >(`/locations/${safeLocationId}/catalogue`, {
       method: 'GET',
@@ -843,10 +1131,25 @@ export class EwityClient {
       res && typeof res === 'object' && !Array.isArray(res) && res.pagination
         ? res.pagination
         : undefined;
+
+    let fullCatalogueValidation: EwityFullCatalogueValidation | undefined;
+    if (page === 1 && !pagination && isEwityFullCatalogueEndpointPath(pathname)) {
+      const candidate = validateEwityFullCatalogueResponse(
+        res,
+        headers,
+        items.length,
+        pathname
+      );
+      if (!candidate.hasPaginationIndicators) {
+        fullCatalogueValidation = candidate;
+      }
+    }
+
     return {
       ...(res && typeof res === 'object' && !Array.isArray(res) ? res : {}),
       data: items,
       pagination,
+      ...(fullCatalogueValidation ? { fullCatalogueValidation } : {}),
     };
   }
 

@@ -3,8 +3,10 @@ import { adminDb, isPermissionDeniedError } from './firebaseAdmin.js';
 import {
   ewityClient,
   EwityConfigError,
+  EwityFullCatalogueValidation,
   getEwityConfig,
   getEwityConfigStatus,
+  isEwityFullCatalogueEndpointPath,
 } from './ewityClient.js';
 import { slugify } from './validation.js';
 import {
@@ -75,12 +77,20 @@ export interface CataloguePageValidation {
   lastPage: number;
   hasExplicitPagination: boolean;
   paginationComplete: boolean;
+  completenessMode?: 'paginated' | 'full_catalogue';
+  fullCatalogueValidated?: boolean;
+  expectedProductCount?: number;
   reason?: string;
 }
 
 /**
  * Validates a single page returned by Ewity's catalogue endpoint and determines
- * whether pagination metadata unambiguously proves the full catalogue was retrieved.
+ * whether completeness is unambiguously established:
+ * - For the documented non-paginated full-catalogue endpoint
+ *   `/platform-v1/locations/{locationId}/catalogue` (page 1, no pagination
+ *   metadata/headers), accepts the endpoint-specific structural validation result.
+ * - For all other endpoints, pages, or paginated responses, requires strict
+ *   pagination metadata confirming every page was fetched.
  */
 export function validateCataloguePageResponse(
   pageRes: unknown,
@@ -112,6 +122,74 @@ export function validateCataloguePageResponse(
   }
 
   const items = record.data;
+
+  // Endpoint-specific completeness path strictly limited to page 1 of the
+  // documented non-paginated full-catalogue endpoint with zero pagination indicators.
+  const fullCatRaw = record.fullCatalogueValidation;
+  const hasExplicitPaginationObject =
+    record.pagination !== undefined && record.pagination !== null;
+  if (
+    currentPage === 1 &&
+    !hasExplicitPaginationObject &&
+    fullCatRaw &&
+    typeof fullCatRaw === 'object' &&
+    !Array.isArray(fullCatRaw)
+  ) {
+    const fc = fullCatRaw as Partial<EwityFullCatalogueValidation>;
+    const endpointMatches =
+      fc.isFullCatalogueEndpoint === true &&
+      typeof fc.endpoint === 'string' &&
+      isEwityFullCatalogueEndpointPath(fc.endpoint);
+
+    if (endpointMatches && !fc.hasPaginationIndicators) {
+      if (fc.valid === true && !fc.malformed) {
+        const countMatches =
+          typeof fc.productCount === 'number' &&
+          Number.isFinite(fc.productCount) &&
+          fc.productCount >= 0 &&
+          fc.flattenedItemCount === items.length &&
+          fc.productCount === items.length;
+
+        if (!countMatches) {
+          return {
+            malformed: true,
+            empty: items.length === 0,
+            lastPage: currentPage,
+            hasExplicitPagination: false,
+            paginationComplete: false,
+            completenessMode: 'full_catalogue',
+            fullCatalogueValidated: false,
+            reason:
+              'Full-catalogue product count mismatch between validated metadata and flattened items; skipping product deactivation for safety.',
+          };
+        }
+
+        return {
+          malformed: false,
+          empty: items.length === 0,
+          lastPage: 1,
+          hasExplicitPagination: false,
+          paginationComplete: true,
+          completenessMode: 'full_catalogue',
+          fullCatalogueValidated: true,
+          expectedProductCount: fc.productCount,
+        };
+      }
+
+      return {
+        malformed: Boolean(fc.malformed),
+        empty: items.length === 0,
+        lastPage: currentPage,
+        hasExplicitPagination: false,
+        paginationComplete: false,
+        completenessMode: 'full_catalogue',
+        fullCatalogueValidated: false,
+        reason:
+          fc.reason ||
+          'Full-catalogue structural validation failed; skipping product deactivation for safety.',
+      };
+    }
+  }
   if (items.length === 0) {
     return {
       malformed: false,
@@ -1123,6 +1201,8 @@ export async function runFullCatalogueSync(
     const PAGE_SIZE = 100;
     const MAX_PAGES = 200; // hard safety bound
     let paginationComplete = false;
+    let fullCatalogueValidated = false;
+    let expectedFullCatalogueCount: number | null = null;
     let abortedDueToInvalidPage = false;
 
     do {
@@ -1145,6 +1225,13 @@ export async function runFullCatalogueSync(
       }
 
       if (validation.empty) {
+        if (validation.fullCatalogueValidated && validation.paginationComplete) {
+          fullCatalogueValidated = true;
+          expectedFullCatalogueCount = 0;
+          paginationComplete = true;
+          lastPage = currentPage;
+          break;
+        }
         paginationComplete = false;
         deactivationBlockedReason =
           validation.reason || 'Empty catalogue response; skipping product deactivation.';
@@ -1176,6 +1263,10 @@ export async function runFullCatalogueSync(
 
       if (validation.paginationComplete) {
         paginationComplete = true;
+        if (validation.fullCatalogueValidated) {
+          fullCatalogueValidated = true;
+          expectedFullCatalogueCount = validation.expectedProductCount ?? items.length;
+        }
         lastPage = currentPage;
         break;
       }
@@ -1204,16 +1295,39 @@ export async function runFullCatalogueSync(
 
     heartbeat?.assertOwned();
 
+    const fullCatalogueCountsConsistent =
+      fullCatalogueValidated &&
+      expectedFullCatalogueCount !== null &&
+      counts.fetched === expectedFullCatalogueCount &&
+      seenEwityProductIds.size === counts.fetched;
+
+    if (
+      fullCatalogueValidated &&
+      !fullCatalogueCountsConsistent &&
+      counts.failed === 0 &&
+      !deactivationBlockedReason
+    ) {
+      const mismatchMsg =
+        `Full-catalogue product count mismatch after processing: expected ${expectedFullCatalogueCount}, ` +
+        `fetched ${counts.fetched}, processed ${seenEwityProductIds.size}. Skipping product deactivation for safety.`;
+      deactivationBlockedReason = mismatchMsg;
+      if (errors.length < 50) errors.push(mismatchMsg);
+    }
+
     // Reconciliation: mark previously Ewity-synced products for this location
     // that are no longer returned as inactive (never delete existing records).
-    // Strictly guarded against empty, partial, malformed, or ambiguous pagination results
-    // and mass-deactivation spikes exceeding EWITY_MAX_DEACTIVATION_RATIO.
+    // Strictly guarded against empty (unless validated full-catalogue), partial,
+    // malformed, or ambiguous pagination results and mass-deactivation spikes
+    // exceeding EWITY_MAX_DEACTIVATION_RATIO.
+    const hasValidatedCount = fullCatalogueValidated
+      ? fullCatalogueCountsConsistent
+      : counts.fetched > 0 && seenEwityProductIds.size > 0;
+
     const canReconcileDeactivations =
       !abortedDueToInvalidPage &&
       paginationComplete &&
-      counts.fetched > 0 &&
       counts.failed === 0 &&
-      seenEwityProductIds.size > 0 &&
+      hasValidatedCount &&
       !deactivationBlockedReason;
 
     if (canReconcileDeactivations) {
