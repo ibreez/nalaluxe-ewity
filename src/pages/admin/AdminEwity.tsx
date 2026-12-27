@@ -17,6 +17,8 @@ import {
   Save,
   Webhook,
   Activity,
+  KeyRound,
+  ShieldCheck,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { authFetch } from '../../utils/apiClient';
@@ -125,6 +127,16 @@ export default function AdminEwity() {
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [expandedLogId, setExpandedLogId] = useState<string | null>(null);
 
+  const [generatingCode, setGeneratingCode] = useState(false);
+  const [connectCode, setConnectCode] = useState<{
+    code: string;
+    expiresAt: string;
+    expiresInSeconds: number;
+    externalAccountId?: string;
+  } | null>(null);
+  const [connectCodeError, setConnectCodeError] = useState<string | null>(null);
+  const [remainingSeconds, setRemainingSeconds] = useState<number>(0);
+
   const ewitySyncBaseUrl = 'https://ewity-sync-xowxsgulkq-as.a.run.app';
   const webhookUrl = `${ewitySyncBaseUrl}/api/webhooks/ewity`;
   const connectUrl = `${ewitySyncBaseUrl}/api/integrations/ewity/connect`;
@@ -156,6 +168,26 @@ export default function AdminEwity() {
   useEffect(() => {
     fetchStatus();
   }, [fetchStatus]);
+
+  const activeCodeExpiresAt = connectCode?.expiresAt ?? '';
+  useEffect(() => {
+    if (!activeCodeExpiresAt) {
+      setRemainingSeconds(0);
+      return;
+    }
+    const expiresMs = new Date(activeCodeExpiresAt).getTime();
+    if (Number.isNaN(expiresMs)) {
+      setRemainingSeconds(0);
+      return;
+    }
+    const updateRemaining = () => {
+      const secs = Math.max(0, Math.floor((expiresMs - Date.now()) / 1000));
+      setRemainingSeconds(secs);
+    };
+    updateRemaining();
+    const timer = window.setInterval(updateRemaining, 1000);
+    return () => window.clearInterval(timer);
+  }, [activeCodeExpiresAt]);
 
   const handleLoadStores = async () => {
     setTestingStores(true);
@@ -264,6 +296,46 @@ export default function AdminEwity() {
       // Clipboard may be blocked in certain iframe contexts
     }
   };
+
+  const handleGenerateConnectCode = async () => {
+    setGeneratingCode(true);
+    setConnectCodeError(null);
+    try {
+      const res = await authFetch('/api/admin/integrations/ewity/connection-code', {
+        method: 'POST',
+        body: JSON.stringify({}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to generate connection code.');
+      }
+      if (typeof data.code !== 'string' || typeof data.expiresAt !== 'string') {
+        throw new Error('Unexpected response while generating connection code.');
+      }
+      setConnectCode({
+        code: data.code,
+        expiresAt: data.expiresAt,
+        expiresInSeconds:
+          typeof data.expiresInSeconds === 'number' ? data.expiresInSeconds : 600,
+        externalAccountId:
+          typeof data.externalAccountId === 'string' ? data.externalAccountId : undefined,
+      });
+    } catch (err) {
+      setConnectCodeError(
+        err instanceof Error ? err.message : 'Unable to generate connection code.'
+      );
+    } finally {
+      setGeneratingCode(false);
+    }
+  };
+
+  const formatCountdown = (totalSeconds: number) => {
+    const mins = Math.floor(totalSeconds / 60);
+    const secs = totalSeconds % 60;
+    return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  };
+
+  const isConnectCodeExpired = Boolean(connectCode) && remainingSeconds <= 0;
 
   const checklist = state
     ? [
@@ -635,13 +707,157 @@ export default function AdminEwity() {
         </div>
       </div>
 
+      {/* Connect Ewity POS Account */}
+      <div className="bg-white rounded-[40px] border border-zinc-200 p-8 shadow-sm space-y-6">
+        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+          <div className="space-y-1">
+            <div className="flex items-center space-x-2.5">
+              <div className="p-2 bg-zinc-900 text-white rounded-xl">
+                <KeyRound size={16} />
+              </div>
+              <h2 className="text-xl font-bold text-zinc-900">Connect Ewity POS Account</h2>
+            </div>
+            <p className="text-sm text-zinc-500">
+              Generate a secure, single-use pairing code to link your Ewity POS app installation to NalaLuxe.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={handleGenerateConnectCode}
+            disabled={generatingCode || Boolean(state?.iamError)}
+            className="flex-shrink-0 px-6 py-3 bg-zinc-900 text-white rounded-2xl font-bold text-sm hover:bg-zinc-800 transition-all disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center space-x-2"
+          >
+            {generatingCode ? (
+              <Loader2 size={16} className="animate-spin" />
+            ) : (
+              <KeyRound size={16} />
+            )}
+            <span>
+              {generatingCode
+                ? 'Generating...'
+                : connectCode
+                ? 'Generate New Code'
+                : 'Generate Connection Code'}
+            </span>
+          </button>
+        </div>
+
+        <ol className="grid grid-cols-1 md:grid-cols-5 gap-3">
+          {[
+            'Click Generate Connection Code to issue a one-time code.',
+            'Copy the generated code with the Copy button.',
+            'Open the NalaLuxe app install screen inside Ewity POS.',
+            'Paste it into the NalaLuxe Connection Code field and submit.',
+            'Verify the account links cleanly before the 10-minute timer ends.',
+          ].map((stepText, idx) => (
+            <li
+              key={idx}
+              className="p-4 rounded-2xl bg-zinc-50 border border-zinc-100 space-y-1.5"
+            >
+              <span className="inline-flex items-center justify-center w-6 h-6 rounded-full bg-zinc-900 text-white text-[11px] font-bold">
+                {idx + 1}
+              </span>
+              <p className="text-xs text-zinc-700 leading-relaxed">{stepText}</p>
+            </li>
+          ))}
+        </ol>
+
+        {connectCodeError && (
+          <div className="p-4 rounded-2xl bg-red-50 border border-red-100 text-red-800 text-xs font-medium flex items-start space-x-2">
+            <AlertCircle size={15} className="flex-shrink-0 mt-0.5" />
+            <span>{connectCodeError}</span>
+          </div>
+        )}
+
+        <AnimatePresence>
+          {connectCode && (
+            <motion.div
+              initial={{ opacity: 0, y: -6 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -6 }}
+              className={`p-6 rounded-3xl border space-y-4 ${
+                isConnectCodeExpired
+                  ? 'bg-amber-50 border-amber-200'
+                  : 'bg-zinc-50 border-zinc-200'
+              }`}
+            >
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="space-y-1">
+                  <span className="text-[10px] font-bold uppercase tracking-[0.2em] text-zinc-500 flex items-center space-x-1.5">
+                    <ShieldCheck size={13} />
+                    <span>One-Time Pairing Code</span>
+                  </span>
+                  <p
+                    className={`font-mono text-2xl sm:text-3xl font-bold tracking-wider break-all ${
+                      isConnectCodeExpired ? 'text-zinc-400 line-through' : 'text-zinc-900'
+                    }`}
+                  >
+                    {connectCode.code}
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => handleCopy('pairing_code', connectCode.code)}
+                  disabled={isConnectCodeExpired}
+                  className="flex-shrink-0 px-5 py-3 bg-white border border-zinc-200 text-zinc-900 rounded-2xl font-bold text-xs hover:bg-zinc-100 transition-all disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center space-x-2"
+                >
+                  {copiedKey === 'pairing_code' ? (
+                    <>
+                      <Check size={15} className="text-emerald-600" />
+                      <span className="text-emerald-600">Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy size={15} />
+                      <span>Copy Code</span>
+                    </>
+                  )}
+                </button>
+              </div>
+
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-3 border-t border-zinc-200/70 text-xs">
+                <div className="flex items-center space-x-2">
+                  <span
+                    className={`inline-flex items-center space-x-1 px-2.5 py-1 rounded-full text-[10px] font-bold uppercase tracking-wider border ${
+                      isConnectCodeExpired
+                        ? 'bg-red-50 text-red-700 border-red-200'
+                        : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    }`}
+                  >
+                    <Clock size={12} />
+                    <span>
+                      {isConnectCodeExpired
+                        ? 'Expired'
+                        : `Expires in ${formatCountdown(remainingSeconds)}`}
+                    </span>
+                  </span>
+                  <span className="text-zinc-500">
+                    {isConnectCodeExpired
+                      ? 'Generate a new code to connect.'
+                      : `Valid until ${formatDateTime(connectCode.expiresAt)}`}
+                  </span>
+                </div>
+                <span className="text-amber-700 font-medium">
+                  Single-use · 10-minute lifetime · Shown once
+                </span>
+              </div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        <p className="text-xs text-zinc-500">
+          For security, only a cryptographic hash of each pairing code is stored on the server. Leaving or refreshing this page clears the displayed code—simply generate a new code if needed. Generating a new code never invalidates codes issued by other administrators.
+        </p>
+      </div>
+
       {/* Webhook & Connect Endpoints */}
       <div className="bg-white rounded-[40px] border border-zinc-200 p-8 shadow-sm space-y-6">
         <div className="flex items-start justify-between gap-4">
           <div>
             <h2 className="text-xl font-bold text-zinc-900">Webhook & Connect Endpoints</h2>
             <p className="text-sm text-zinc-500 mt-1">
-              Register these HTTPS URLs in your Ewity platform app settings. All incoming events verify <span className="font-mono text-xs">X-Ewity-Signature</span> via HMAC-SHA256.
+              Register these HTTPS URLs in your Ewity platform app settings. Webhooks and App UI verify <span className="font-mono text-xs">X-Ewity-Signature</span> via HMAC-SHA256; the Connect endpoint authenticates with Bearer <span className="font-mono text-xs">EWITY_PLATFORM_TOKEN</span>.
             </p>
           </div>
           <span

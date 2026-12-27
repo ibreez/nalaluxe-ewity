@@ -46,6 +46,11 @@ import { createEwityAdminRouter } from './server/ewityAdminProxyRoutes.js';
 import { createEwityInternalRouter } from './server/ewityInternalRoutes.js';
 import { getEwitySyncServiceUrl, isEwityProxyMode } from './server/ewitySyncProxyClient.js';
 import {
+  getEwityConnectResponse,
+  verifyAndConsumeEwityConnectionCode,
+  verifyEwityPlatformBearerToken,
+} from './server/ewityConnectService.js';
+import {
   escapeMarkdownV2,
   getPublicTelegramInfo,
   sendServerTelegramMessage,
@@ -531,15 +536,70 @@ async function startServer() {
   // =========================================================================
   // 4. Protected Admin Settings Endpoints (Never Return Secrets in Plaintext)
   // =========================================================================
+  const DEFAULT_PRODUCT_IMAGE_PATH = '/assets/default-product.jpg';
+
+  function sanitizeDefaultProductImageUrl(
+    raw: unknown
+  ): { ok: true; url: string } | { ok: false; error: string } {
+    if (raw === undefined || raw === null || raw === '') {
+      return { ok: true, url: '' };
+    }
+    if (typeof raw !== 'string') {
+      return { ok: false, error: 'Default product image URL must be a string.' };
+    }
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      return { ok: true, url: '' };
+    }
+    if (trimmed.length > 2000) {
+      return { ok: false, error: 'Default product image URL must be 2000 characters or fewer.' };
+    }
+    if (trimmed.startsWith('/')) {
+      if (trimmed.startsWith('//')) {
+        return { ok: false, error: 'Protocol-relative URLs are not allowed.' };
+      }
+      return { ok: true, url: trimmed };
+    }
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        return { ok: false, error: 'Default product image URL must use https://, http://, or a relative / path.' };
+      }
+      return { ok: true, url: trimmed };
+    } catch {
+      return { ok: false, error: 'Please enter a valid image URL (https://..., http://..., or /path).' };
+    }
+  }
+
+  app.get('/api/public/storefront-settings', async (_req, res) => {
+    try {
+      const snap = await adminDb.collection('settings').doc('storefront').get();
+      const data = snap.exists ? snap.data() || {} : {};
+      const parsed = sanitizeDefaultProductImageUrl(data.defaultProductImageUrl);
+      const customUrl = parsed.ok ? parsed.url : '';
+      res.json({
+        defaultProductImageUrl: customUrl || DEFAULT_PRODUCT_IMAGE_PATH,
+        isCustom: customUrl.length > 0,
+      });
+    } catch {
+      res.json({
+        defaultProductImageUrl: DEFAULT_PRODUCT_IMAGE_PATH,
+        isCustom: false,
+      });
+    }
+  });
+
   app.get('/api/admin/settings/status', requireAdmin, async (_req, res) => {
     try {
-      const [emailSnap, telegramSnap] = await Promise.all([
+      const [emailSnap, telegramSnap, storefrontSnap] = await Promise.all([
         adminDb.collection('settings').doc('email').get(),
         adminDb.collection('settings').doc('telegram').get(),
+        adminDb.collection('settings').doc('storefront').get(),
       ]);
 
       const e = emailSnap.exists ? emailSnap.data() || {} : {};
       const t = telegramSnap.exists ? telegramSnap.data() || {} : {};
+      const s = storefrontSnap.exists ? storefrontSnap.data() || {} : {};
 
       res.json({
         email: {
@@ -558,6 +618,44 @@ async function startServer() {
           hasBotToken: Boolean(t.botToken),
           enabled: Boolean(t.enabled),
         },
+        storefront: {
+          defaultProductImageUrl:
+            typeof s.defaultProductImageUrl === 'string' ? s.defaultProductImageUrl : '',
+        },
+      });
+    } catch (err) {
+      const formatted = formatAdminFirestoreError(err);
+      res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
+    }
+  });
+
+  app.post('/api/admin/settings/storefront', requireAdmin, async (req: AuthenticatedRequest, res) => {
+    try {
+      const body = req.body || {};
+      const validated = sanitizeDefaultProductImageUrl(body.defaultProductImageUrl);
+      if (validated.ok === false) {
+        return res.status(400).json({ error: (validated as { ok: false; error: string }).error });
+      }
+
+      const ref = adminDb.collection('settings').doc('storefront');
+      await ref.set(
+        {
+          defaultProductImageUrl: validated.url,
+          updatedAt: FieldValue.serverTimestamp(),
+        },
+        { merge: true }
+      );
+
+      await writeAuditLog(
+        req.authUser!.uid,
+        req.authUser!.email,
+        'settings.storefront.updated',
+        'settings/storefront'
+      );
+      res.json({
+        success: true,
+        defaultProductImageUrl: validated.url,
+        effectiveDefaultProductImageUrl: validated.url || DEFAULT_PRODUCT_IMAGE_PATH,
       });
     } catch (err) {
       const formatted = formatAdminFirestoreError(err);
@@ -900,33 +998,59 @@ async function startServer() {
     }
   });
 
-  app.get('/api/integrations/ewity/connect', (_req, res) => {
+  // Official Ewity Connect Flow (Bearer auth using EWITY_PLATFORM_TOKEN — never webhook HMAC)
+  app.get('/api/integrations/ewity/connect', (req, res) => {
     if (guardEwityPublicEndpoint(res, '/api/integrations/ewity/connect')) return;
-    res.json({
-      app: 'NalaLuxe Storefront',
-      description: 'Connect your Ewity POS online location to synchronize products and receive web orders.',
-      configured: getEwityConfigStatus().webhookConfigured,
-    });
+    res.setHeader('Cache-Control', 'no-store');
+    const authCheck = verifyEwityPlatformBearerToken(req.header('authorization'));
+    if (authCheck.ok === false) {
+      return res.status(authCheck.status).json({
+        error: authCheck.error,
+        code: authCheck.code,
+      });
+    }
+    return res.status(200).json(getEwityConnectResponse());
   });
 
   app.post('/api/integrations/ewity/connect', async (req: AuthenticatedRequest, res) => {
     if (guardEwityPublicEndpoint(res, '/api/integrations/ewity/connect')) return;
-    const rawBody = req.rawBody;
-    if (!rawBody) {
-      return res.status(400).json({ error: 'Missing raw request body.' });
-    }
-    const cfg = getEwityConfigStatus();
-    if (!cfg.webhookConfigured) {
-      return res.status(503).json({
-        error: 'EWITY_WEBHOOK_SECRET is not configured yet.',
-        code: 'WEBHOOK_NOT_CONFIGURED',
+    res.setHeader('Cache-Control', 'no-store');
+    const authCheck = verifyEwityPlatformBearerToken(req.header('authorization'));
+    if (authCheck.ok === false) {
+      return res.status(authCheck.status).json({
+        error: authCheck.error,
+        code: authCheck.code,
       });
     }
-    const verified = verifyEwityWebhookSignature(rawBody, req.header('X-Ewity-Signature'));
-    if (!verified.ok) {
-      return res.status(401).json({ error: verified.reason || 'Invalid signature.' });
+
+    const body = req.body;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return res.status(400).json({
+        error: 'Invalid JSON body. Expected { "connect_code": "..." }.',
+        code: 'INVALID_CONNECT_CODE',
+      });
     }
-    res.status(200).json({ ok: true, status: 'verified' });
+
+    const connectCode = (body as Record<string, unknown>).connect_code;
+    try {
+      const verification = await verifyAndConsumeEwityConnectionCode(connectCode);
+      if (verification.ok === false) {
+        return res.status(verification.status).json({
+          error: verification.error,
+          code: verification.code,
+        });
+      }
+      return res.status(200).json({
+        external_account_id: verification.external_account_id,
+        display_name: verification.display_name,
+      });
+    } catch (err) {
+      const formatted = formatAdminFirestoreError(err);
+      return res.status(formatted.status).json({
+        error: formatted.message,
+        code: formatted.code,
+      });
+    }
   });
 
   // Ewity App UI URL (v1 native UI documents + action handler)

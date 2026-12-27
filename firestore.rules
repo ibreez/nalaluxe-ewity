@@ -166,6 +166,9 @@ service cloud.firestore {
       allow read: if isAdmin();
       allow write: if false;
     }
+    match /ewity_connect_codes/{codeHash} {
+      allow read, write: if false; // Server-side Admin SDK only (hashed one-time pairing codes)
+    }
 
     // ===============================================================
     // Homepage Rules (Public storefront read, admin write)

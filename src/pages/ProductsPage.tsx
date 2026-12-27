@@ -13,8 +13,13 @@ import Breadcrumbs from '../components/Breadcrumbs';
 
 import { Product, Category } from '../types';
 import { getProductImageUrl } from '../utils/productUtils';
+import {
+  FALLBACK_DEFAULT_PRODUCT_IMAGE,
+  useStorefrontSettings,
+} from '../context/StorefrontSettingsContext';
 
 export default function ProductsPage() {
+  const { defaultProductImageUrl } = useStorefrontSettings();
   const [allProducts, setAllProducts] = useState<Product[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchParams, setSearchParams] = useSearchParams();
@@ -203,7 +208,7 @@ export default function ProductsPage() {
       name: product.name,
       price: product.salePrice || product.price,
       quantity: 1,
-      image: getProductImageUrl(product) || 'https://picsum.photos/seed/product/600/800'
+      image: getProductImageUrl(product) || defaultProductImageUrl
     }));
   };
 
@@ -220,7 +225,7 @@ export default function ProductsPage() {
       id: product.id,
       name: product.name,
       price: product.salePrice || product.price,
-      image: getProductImageUrl(product) || 'https://picsum.photos/seed/product/600/800'
+      image: getProductImageUrl(product) || defaultProductImageUrl
     };
 
     if (isWishlisted) {
@@ -565,10 +570,18 @@ export default function ProductsPage() {
                     <Link to={`/product/${product.id}`} className="block flex-1 p-2 sm:p-3 pb-0">
                       <div className="relative aspect-[4/5] rounded-xl overflow-hidden bg-slate-50 transition-all duration-500">
                         <img 
-                          src={getProductImageUrl(product) || 'https://picsum.photos/seed/product/600/800'} 
+                          src={getProductImageUrl(product) || defaultProductImageUrl} 
                           alt={product.name} 
                           className={`object-cover w-full h-full transition-all duration-1000 ${product.images?.[1] ? 'group-hover:opacity-0' : 'group-hover:scale-105'}`}
                           referrerPolicy="no-referrer"
+                          onError={(e) => {
+                            const target = e.currentTarget;
+                            if (!target.src.endsWith(defaultProductImageUrl)) {
+                              target.src = defaultProductImageUrl;
+                            } else if (!target.src.endsWith(FALLBACK_DEFAULT_PRODUCT_IMAGE)) {
+                              target.src = FALLBACK_DEFAULT_PRODUCT_IMAGE;
+                            }
+                          }}
                         />
                         {getProductImageUrl(product, 1) ? (
                           <img 

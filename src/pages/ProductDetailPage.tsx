@@ -13,6 +13,10 @@ import Breadcrumbs from '../components/Breadcrumbs';
 
 import { Product, Category, ProductImage } from '../types';
 import { getProductImageUrl } from '../utils/productUtils';
+import {
+  FALLBACK_DEFAULT_PRODUCT_IMAGE,
+  useStorefrontSettings,
+} from '../context/StorefrontSettingsContext';
 
 const Accordion = ({ title, children }: { title: string; children: React.ReactNode }) => {
   const [isOpen, setIsOpen] = useState(false);
@@ -62,6 +66,42 @@ export default function ProductDetailPage() {
   const [activeImage, setActiveImage] = useState(0);
   const [isAcquired, setIsAcquired] = useState(false);
   const [relatedProducts, setRelatedProducts] = useState<Product[]>([]);
+  const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
+  const { defaultProductImageUrl } = useStorefrontSettings();
+  const safeDefaultImage =
+    !failedImages[defaultProductImageUrl] && defaultProductImageUrl
+      ? defaultProductImageUrl
+      : FALLBACK_DEFAULT_PRODUCT_IMAGE;
+
+  useEffect(() => {
+    setFailedImages({});
+  }, [id]);
+
+  const galleryImages = useMemo(() => {
+    if (!product) return [] as { url: string; color?: string | null }[];
+    const list = Array.isArray(product.images) ? product.images : [];
+    const normalized = list
+      .map((img) => {
+        if (typeof img === 'string') {
+          return { url: img.trim(), color: null };
+        }
+        return { url: (img?.url || '').trim(), color: img?.color ?? null };
+      })
+      .filter((img) => img.url.length > 0 && !failedImages[img.url]);
+
+    if (normalized.length > 0) return normalized;
+
+    // Defensive fallback if a legacy document stored a single image field instead of images[]
+    const legacyProduct = product as unknown as Record<string, unknown>;
+    const legacyUrl = [legacyProduct.imageUrl, legacyProduct.image_url, legacyProduct.image]
+      .find((v): v is string => typeof v === 'string' && v.trim().length > 0)
+      ?.trim();
+    if (legacyUrl && !failedImages[legacyUrl]) {
+      return [{ url: legacyUrl, color: null }];
+    }
+
+    return [];
+  }, [product, failedImages]);
 
   const selectedVariant = useMemo(() => {
     if (!product?.variants || Object.keys(selectedAttributes).length === 0) return null;
@@ -199,7 +239,7 @@ export default function ProductDetailPage() {
       name: product.name,
       price: currentPrice,
       quantity: 1,
-      image: getProductImageUrl(product) || '',
+      image: getProductImageUrl(product) || safeDefaultImage,
       variant: Object.keys(variantData).length > 0 ? variantData : undefined
     }));
 
@@ -215,7 +255,7 @@ export default function ProductDetailPage() {
       id: product.id,
       name: product.name,
       price: product.salePrice || product.price,
-      image: getProductImageUrl(product) || ''
+      image: getProductImageUrl(product) || safeDefaultImage
     };
 
     if (isWishlisted) {
@@ -269,34 +309,58 @@ export default function ProductDetailPage() {
           {/* Left Column: Film-Strip Gallery */}
           <div className="lg:col-span-7 space-y-12">
             <div className="grid grid-cols-1 gap-12">
-              {product.images?.map((img, i) => (
-                <div key={i} className="relative group overflow-hidden bg-white">
-                  <motion.div
-                    initial={{ opacity: 0 }}
-                    whileInView={{ opacity: 1 }}
-                    viewport={{ once: true }}
-                    transition={{ duration: 1.2 }}
-                    className="relative aspect-[3/4]"
-                  >
-                    {(typeof img === 'string' ? img : img?.url) ? (
-                      <img 
-                        src={typeof img === 'string' ? img : img.url} 
-                        alt="" 
+              {galleryImages.length > 0 ? (
+                galleryImages.map((img, i) => (
+                  <div key={`${img.url}-${i}`} className="relative group overflow-hidden bg-white">
+                    <motion.div
+                      initial={{ opacity: i === 0 ? 1 : 0 }}
+                      animate={{ opacity: 1 }}
+                      transition={{ duration: 0.6 }}
+                      className="relative aspect-[3/4]"
+                    >
+                      <img
+                        src={img.url}
+                        alt={product.name}
                         className="w-full h-full object-cover transition-transform duration-[2s] group-hover:scale-105"
                         referrerPolicy="no-referrer"
+                        onError={() => {
+                          setFailedImages((prev) =>
+                            prev[img.url] ? prev : { ...prev, [img.url]: true }
+                          );
+                        }}
                       />
-                    ) : null}
-                    <div className="absolute top-8 left-8 text-[10px] font-mono text-white/50 mix-blend-difference">
-                      FRAME_0{i + 1}
-                    </div>
-                    {i === 0 && (
-                      <div className="absolute top-1/2 -right-8 -translate-y-1/2 rotate-90 origin-right whitespace-nowrap text-[9px] uppercase tracking-[0.5em] text-black/20 font-light pointer-events-none">
-                        Spring / Summer 2026 Collection
+                      <div className="absolute top-8 left-8 text-[10px] font-mono text-white/50 mix-blend-difference">
+                        FRAME_0{i + 1}
                       </div>
-                    )}
-                  </motion.div>
+                      {i === 0 && (
+                        <div className="absolute top-1/2 -right-8 -translate-y-1/2 rotate-90 origin-right whitespace-nowrap text-[9px] uppercase tracking-[0.5em] text-black/20 font-light pointer-events-none">
+                          Spring / Summer 2026 Collection
+                        </div>
+                      )}
+                    </motion.div>
+                  </div>
+                ))
+              ) : (
+                <div className="relative group overflow-hidden bg-white">
+                  <div className="relative aspect-[3/4]">
+                    <img
+                      src={safeDefaultImage}
+                      alt={product.name}
+                      className="w-full h-full object-cover"
+                      referrerPolicy="no-referrer"
+                      onError={() => {
+                        if (safeDefaultImage !== FALLBACK_DEFAULT_PRODUCT_IMAGE) {
+                          setFailedImages((prev) =>
+                            prev[safeDefaultImage]
+                              ? prev
+                              : { ...prev, [safeDefaultImage]: true }
+                          );
+                        }
+                      }}
+                    />
+                  </div>
                 </div>
-              ))}
+              )}
             </div>
           </div>
 
@@ -497,14 +561,38 @@ export default function ProductDetailPage() {
                     window.scrollTo(0, 0);
                   }}>
                     <div className="relative aspect-[3/4] overflow-hidden bg-white">
-                      {getProductImageUrl(p) ? (
+                      {getProductImageUrl(p) && !failedImages[getProductImageUrl(p)] ? (
                         <img 
                           src={getProductImageUrl(p)} 
                           alt={p.name} 
                           className="w-full h-full object-cover transition-transform duration-[2s] group-hover:scale-105"
                           referrerPolicy="no-referrer"
+                          onError={() => {
+                            const url = getProductImageUrl(p);
+                            if (url) {
+                              setFailedImages((prev) =>
+                                prev[url] ? prev : { ...prev, [url]: true }
+                              );
+                            }
+                          }}
                         />
-                      ) : null}
+                      ) : (
+                        <img
+                          src={safeDefaultImage}
+                          alt={p.name}
+                          className="w-full h-full object-cover transition-transform duration-[2s] group-hover:scale-105"
+                          referrerPolicy="no-referrer"
+                          onError={() => {
+                            if (safeDefaultImage !== FALLBACK_DEFAULT_PRODUCT_IMAGE) {
+                              setFailedImages((prev) =>
+                                prev[safeDefaultImage]
+                                  ? prev
+                                  : { ...prev, [safeDefaultImage]: true }
+                              );
+                            }
+                          }}
+                        />
+                      )}
                       <div className="absolute top-6 left-6 text-[9px] font-mono text-black/30">
                         LOOK_0{i + 1}
                       </div>

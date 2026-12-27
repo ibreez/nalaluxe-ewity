@@ -171,6 +171,7 @@ export interface EwitySyncProxyClient {
     payload: { confirmManualRetry?: boolean },
     actor: EwityActorContext
   ): Promise<Record<string, unknown>>;
+  generateConnectionCode(actor: EwityActorContext): Promise<Record<string, unknown>>;
 }
 
 export function createEwitySyncProxyClient(
@@ -313,6 +314,8 @@ export function createEwitySyncProxyClient(
         payload,
         actor
       ),
+    generateConnectionCode: (actor) =>
+      request('POST', '/api/internal/ewity/connection-code', {}, actor),
   };
 }
 

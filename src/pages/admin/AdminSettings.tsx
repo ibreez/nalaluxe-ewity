@@ -1,7 +1,11 @@
 import React, { useState, useEffect } from 'react';
-import { Save, Mail, Shield, Server, Loader2, Globe } from 'lucide-react';
+import { Save, Mail, Shield, Server, Loader2, Globe, Image as ImageIcon, RotateCcw } from 'lucide-react';
 import { motion } from 'motion/react';
 import { authFetch } from '../../utils/apiClient';
+import {
+  FALLBACK_DEFAULT_PRODUCT_IMAGE,
+  useStorefrontSettings,
+} from '../../context/StorefrontSettingsContext';
 
 interface EmailSettings {
   smtpHost: string;
@@ -43,9 +47,20 @@ const defaultTelegramSettings: TelegramSettings = {
   enabled: false,
 };
 
+interface StorefrontSettings {
+  defaultProductImageUrl: string;
+}
+
+const defaultStorefrontSettings: StorefrontSettings = {
+  defaultProductImageUrl: '',
+};
+
 export default function AdminSettings() {
+  const { refreshStorefrontSettings } = useStorefrontSettings();
   const [emailSettings, setEmailSettings] = useState<EmailSettings>(defaultEmailSettings);
   const [telegramSettings, setTelegramSettings] = useState<TelegramSettings>(defaultTelegramSettings);
+  const [storefrontSettings, setStorefrontSettings] = useState<StorefrontSettings>(defaultStorefrontSettings);
+  const [previewFailed, setPreviewFailed] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
@@ -73,6 +88,12 @@ export default function AdminSettings() {
             botToken: '',
           });
         }
+        if (data.storefront) {
+          setStorefrontSettings({
+            defaultProductImageUrl: data.storefront.defaultProductImageUrl || '',
+          });
+          setPreviewFailed(false);
+        }
       } catch (error: any) {
         console.error('Error fetching settings:', error);
         setMessage({
@@ -91,7 +112,7 @@ export default function AdminSettings() {
     setSaving(true);
     setMessage(null);
     try {
-      const [emailRes, telegramRes] = await Promise.all([
+      const [emailRes, telegramRes, storefrontRes] = await Promise.all([
         authFetch('/api/admin/settings/email', {
           method: 'POST',
           body: JSON.stringify(emailSettings),
@@ -100,13 +121,19 @@ export default function AdminSettings() {
           method: 'POST',
           body: JSON.stringify(telegramSettings),
         }),
+        authFetch('/api/admin/settings/storefront', {
+          method: 'POST',
+          body: JSON.stringify(storefrontSettings),
+        }),
       ]);
 
       const emailData = await emailRes.json().catch(() => ({}));
       const telegramData = await telegramRes.json().catch(() => ({}));
+      const storefrontData = await storefrontRes.json().catch(() => ({}));
 
       if (!emailRes.ok) throw new Error(emailData.error || 'Failed to save email settings');
       if (!telegramRes.ok) throw new Error(telegramData.error || 'Failed to save Telegram settings');
+      if (!storefrontRes.ok) throw new Error(storefrontData.error || 'Failed to save storefront settings');
 
       setEmailSettings((prev) => ({
         ...prev,
@@ -118,6 +145,7 @@ export default function AdminSettings() {
         hasBotToken: prev.hasBotToken || prev.botToken.trim().length > 0,
         botToken: '',
       }));
+      await refreshStorefrontSettings();
       setMessage({ type: 'success', text: 'Settings saved securely on server.' });
     } catch (error: any) {
       console.error('Error saving settings:', error);
@@ -174,6 +202,80 @@ export default function AdminSettings() {
       </div>
 
       <form onSubmit={handleSave} className="space-y-8">
+        {/* Default Product Image */}
+        <section className="bg-white rounded-3xl border border-gray-100 p-8 shadow-sm">
+          <div className="flex items-center space-x-3 mb-6">
+            <div className="p-2 bg-amber-50 text-amber-700 rounded-xl">
+              <ImageIcon size={20} />
+            </div>
+            <div>
+              <h2 className="text-xl font-bold">Default Product Image</h2>
+              <p className="text-xs text-gray-500 mt-0.5">
+                Shown whenever a product has no photo or its image URL fails to load.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-col sm:flex-row gap-6 items-start">
+            <div className="w-28 aspect-[3/4] rounded-2xl overflow-hidden bg-gray-50 border border-gray-200 shrink-0">
+              <img
+                src={
+                  previewFailed
+                    ? FALLBACK_DEFAULT_PRODUCT_IMAGE
+                    : storefrontSettings.defaultProductImageUrl.trim() ||
+                      FALLBACK_DEFAULT_PRODUCT_IMAGE
+                }
+                alt="Default product preview"
+                className="w-full h-full object-cover"
+                referrerPolicy="no-referrer"
+                onError={() => {
+                  if (storefrontSettings.defaultProductImageUrl.trim()) {
+                    setPreviewFailed(true);
+                  }
+                }}
+              />
+            </div>
+
+            <div className="flex-1 w-full space-y-3">
+              <label className="text-sm font-bold text-gray-700 block">
+                Default Image URL
+              </label>
+              <input
+                type="text"
+                value={storefrontSettings.defaultProductImageUrl}
+                onChange={(e) => {
+                  setPreviewFailed(false);
+                  setStorefrontSettings({ defaultProductImageUrl: e.target.value });
+                }}
+                placeholder="https://example.com/default-product.jpg (leave blank for built-in)"
+                className="w-full px-4 py-3 rounded-xl border border-gray-200 focus:outline-none focus:ring-1 focus:ring-black"
+              />
+              {previewFailed && (
+                <p className="text-xs text-red-600">
+                  Could not load preview from this URL. Showing built-in default instead.
+                </p>
+              )}
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPreviewFailed(false);
+                    setStorefrontSettings({ defaultProductImageUrl: '' });
+                  }}
+                  disabled={!storefrontSettings.defaultProductImageUrl}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-gray-600 hover:text-black disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                >
+                  <RotateCcw size={13} />
+                  Reset to built-in default
+                </button>
+                <span className="text-[11px] text-gray-400">
+                  Accepts https://, http://, or relative / paths. Recommended aspect ratio 3:4.
+                </span>
+              </div>
+            </div>
+          </div>
+        </section>
+
         {/* SMTP Configuration */}
         <section className="bg-white rounded-3xl border border-gray-100 p-8 shadow-sm">
           <div className="flex items-center space-x-3 mb-6">

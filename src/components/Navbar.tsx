@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { Search, User, ShoppingBag, Menu, X, ChevronDown, LogOut, LayoutDashboard, UserCircle, Package, Heart } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
@@ -11,6 +11,183 @@ import BannerDisplay from './BannerDisplay';
 import { Product, Category } from '../types';
 import { getProductImageUrl } from '../utils/productUtils';
 
+const TILE_ASPECT_RATIO = 4 / 5; // Matches existing aspect-[4/5] tile proportion
+const MIN_READABLE_TILE_WIDTH = 128;
+const BASELINE_MAX_CATEGORIES = 8;
+
+interface MegaMenuLayout {
+  columns: number;
+  rows: number;
+  tileWidth: number;
+  gap: number;
+  verticalPadding: number;
+  horizontalPadding: number;
+  maxContainerWidth: number;
+  maxPanelHeight: number;
+  labelMargin: number;
+  labelFontSize: number;
+  exploreFontSize: number;
+  needsScroll: boolean;
+}
+
+function computeMegaMenuLayout(
+  count: number,
+  viewportWidth: number,
+  viewportHeight: number,
+  navBottom: number
+): MegaMenuLayout {
+  const safeCount = Math.max(0, count);
+  const horizontalPadding = viewportWidth < 1024 ? 24 : 32;
+  const maxContainerWidth =
+    safeCount <= BASELINE_MAX_CATEGORIES
+      ? Math.min(1280, Math.max(320, viewportWidth))
+      : Math.min(1440, Math.max(320, viewportWidth));
+
+  const verticalPadding =
+    safeCount <= BASELINE_MAX_CATEGORIES
+      ? viewportHeight < 760
+        ? 24
+        : 48
+      : Math.max(20, Math.min(36, Math.round(viewportHeight * 0.032)));
+
+  const bottomMargin = 16;
+  const availableWidth = Math.max(240, maxContainerWidth - horizontalPadding * 2);
+  const maxPanelHeight = Math.max(220, viewportHeight - navBottom);
+  const availableHeight = Math.max(180, maxPanelHeight - verticalPadding * 2 - bottomMargin);
+
+  if (safeCount === 0) {
+    return {
+      columns: 1,
+      rows: 1,
+      tileWidth: Math.min(320, availableWidth),
+      gap: 32,
+      verticalPadding,
+      horizontalPadding,
+      maxContainerWidth,
+      maxPanelHeight,
+      labelMargin: 16,
+      labelFontSize: 14,
+      exploreFontSize: 18,
+      needsScroll: false,
+    };
+  }
+
+  // Preserve the current 4-column baseline layout for 8 or fewer categories,
+  // scaling down only if the viewport height/width cannot fit every row cleanly.
+  if (safeCount <= BASELINE_MAX_CATEGORIES) {
+    const gap = viewportWidth < 900 ? 20 : 32;
+    const cols =
+      viewportWidth < 640
+        ? Math.min(safeCount, 2)
+        : viewportWidth < 900
+          ? Math.min(safeCount, 3)
+          : 4;
+    const rows = Math.ceil(safeCount / cols);
+    const labelOverhead = 40;
+    const maxWidthByCol = (availableWidth - gap * (cols - 1)) / cols;
+    const maxWidthByRow =
+      ((availableHeight - gap * (rows - 1)) / rows - labelOverhead) * TILE_ASPECT_RATIO;
+    const tileWidth = Math.max(
+      MIN_READABLE_TILE_WIDTH,
+      Math.floor(Math.min(maxWidthByCol, maxWidthByRow))
+    );
+    const totalHeight =
+      rows * (tileWidth / TILE_ASPECT_RATIO + labelOverhead) +
+      Math.max(0, rows - 1) * gap +
+      verticalPadding * 2;
+
+    return {
+      columns: cols,
+      rows,
+      tileWidth,
+      gap,
+      verticalPadding,
+      horizontalPadding,
+      maxContainerWidth,
+      maxPanelHeight,
+      labelMargin: 16,
+      labelFontSize: tileWidth < 180 ? 12 : 14,
+      exploreFontSize: tileWidth < 180 ? 14 : 18,
+      needsScroll: totalHeight > maxPanelHeight,
+    };
+  }
+
+  // For more than 8 categories, evaluate candidate column/row combinations to find
+  // the largest uniform tile size that fits the available viewport while favoring fuller rows.
+  const minGap = 14;
+  const maxGap = 24;
+  const labelOverhead = 36;
+  const minCols = viewportWidth < 640 ? 2 : viewportWidth < 900 ? 3 : 4;
+  const maxColsFit = Math.max(
+    minCols,
+    Math.floor((availableWidth + minGap) / (MIN_READABLE_TILE_WIDTH + minGap))
+  );
+  const maxCols = Math.min(safeCount, maxColsFit);
+
+  let bestFit: { cols: number; rows: number; tileWidth: number; gap: number; score: number } | null = null;
+  let bestFallback: { cols: number; rows: number; tileWidth: number; gap: number; score: number } | null = null;
+
+  for (let cols = minCols; cols <= maxCols; cols++) {
+    const rows = Math.ceil(safeCount / cols);
+    const gap = Math.max(minGap, Math.min(maxGap, Math.round(28 - cols * 1.6)));
+    const maxWidthByCol = (availableWidth - gap * (cols - 1)) / cols;
+    const maxWidthByRow =
+      ((availableHeight - gap * (rows - 1)) / rows - labelOverhead) * TILE_ASPECT_RATIO;
+
+    const fitTileWidth = Math.min(maxWidthByCol, maxWidthByRow);
+    const fillRatio = safeCount / (cols * rows);
+    const score = fitTileWidth * (0.82 + 0.18 * fillRatio);
+
+    if (fitTileWidth >= MIN_READABLE_TILE_WIDTH) {
+      if (!bestFit || score > bestFit.score) {
+        bestFit = { cols, rows, tileWidth: Math.floor(fitTileWidth), gap, score };
+      }
+    }
+
+    const cappedColWidth = Math.min(maxWidthByCol, 220);
+    if (cappedColWidth >= MIN_READABLE_TILE_WIDTH) {
+      const fallbackScore = cappedColWidth * (0.7 + 0.3 * fillRatio);
+      if (!bestFallback || fallbackScore > bestFallback.score) {
+        bestFallback = {
+          cols,
+          rows,
+          tileWidth: Math.floor(cappedColWidth),
+          gap,
+          score: fallbackScore,
+        };
+      }
+    }
+  }
+
+  const chosen = bestFit || bestFallback || {
+    cols: minCols,
+    rows: Math.ceil(safeCount / minCols),
+    tileWidth: Math.max(110, Math.floor((availableWidth - minGap * (minCols - 1)) / minCols)),
+    gap: minGap,
+    score: 0,
+  };
+
+  const totalHeight =
+    chosen.rows * (chosen.tileWidth / TILE_ASPECT_RATIO + labelOverhead) +
+    Math.max(0, chosen.rows - 1) * chosen.gap +
+    verticalPadding * 2;
+
+  return {
+    columns: chosen.cols,
+    rows: chosen.rows,
+    tileWidth: chosen.tileWidth,
+    gap: chosen.gap,
+    verticalPadding,
+    horizontalPadding,
+    maxContainerWidth,
+    maxPanelHeight,
+    labelMargin: chosen.tileWidth < 180 ? 8 : 12,
+    labelFontSize: chosen.tileWidth < 155 ? 11 : chosen.tileWidth < 210 ? 12 : 14,
+    exploreFontSize: chosen.tileWidth < 155 ? 12 : chosen.tileWidth < 210 ? 14 : 18,
+    needsScroll: totalHeight > maxPanelHeight,
+  };
+}
+
 export default function Navbar() {
   const [isScrolled, setIsScrolled] = useState(false);
   const [isSearchOpen, setIsSearchOpen] = useState(false);
@@ -22,6 +199,12 @@ export default function Navbar() {
   const [categories, setCategories] = useState<Category[]>([]);
   const [suggestedProducts, setSuggestedProducts] = useState<Product[]>([]);
   const [suggestedCategories, setSuggestedCategories] = useState<Category[]>([]);
+  const navRef = useRef<HTMLElement | null>(null);
+  const [viewport, setViewport] = useState(() => ({
+    width: typeof window !== 'undefined' ? window.innerWidth : 1280,
+    height: typeof window !== 'undefined' ? window.innerHeight : 800,
+  }));
+  const [navBottom, setNavBottom] = useState(72);
   
   const { user } = useSelector((state: RootState) => state.auth);
   const { items } = useSelector((state: RootState) => state.cart);
@@ -46,13 +229,48 @@ export default function Navbar() {
     fetchCategories();
   }, []);
 
+  const updateLayoutMetrics = useCallback(() => {
+    setViewport({
+      width: window.innerWidth,
+      height: window.innerHeight,
+    });
+    if (navRef.current) {
+      const rect = navRef.current.getBoundingClientRect();
+      if (rect.bottom > 0) {
+        setNavBottom(Math.round(rect.bottom));
+      }
+    }
+  }, []);
+
   useEffect(() => {
     const handleScroll = () => {
       setIsScrolled(window.scrollY > 20);
+      if (navRef.current) {
+        const rect = navRef.current.getBoundingClientRect();
+        if (rect.bottom > 0) {
+          setNavBottom(Math.round(rect.bottom));
+        }
+      }
     };
+    updateLayoutMetrics();
     window.addEventListener('scroll', handleScroll);
-    return () => window.removeEventListener('scroll', handleScroll);
-  }, []);
+    window.addEventListener('resize', updateLayoutMetrics);
+    return () => {
+      window.removeEventListener('scroll', handleScroll);
+      window.removeEventListener('resize', updateLayoutMetrics);
+    };
+  }, [updateLayoutMetrics]);
+
+  useEffect(() => {
+    if (isMegaMenuOpen) {
+      updateLayoutMetrics();
+    }
+  }, [isMegaMenuOpen, updateLayoutMetrics]);
+
+  const megaMenuLayout = useMemo(
+    () => computeMegaMenuLayout(categories.length, viewport.width, viewport.height, navBottom),
+    [categories.length, viewport.width, viewport.height, navBottom]
+  );
 
   useEffect(() => {
     if (searchQuery.length > 1) {
@@ -87,13 +305,13 @@ export default function Navbar() {
     }
   }, [searchQuery, categories]);
 
-  // Close menus on route change
+  // Close menus on route or query parameter change
   useEffect(() => {
     setIsMobileMenuOpen(false);
     setIsMegaMenuOpen(false);
     setIsAccountOpen(false);
     setIsSearchOpen(false);
-  }, [location.pathname]);
+  }, [location.pathname, location.search]);
 
   const handleLogout = () => {
     auth.signOut();
@@ -144,6 +362,7 @@ export default function Navbar() {
   return (
     <>
       <motion.nav
+        ref={navRef}
         initial={{ y: -100 }}
         animate={{ y: 0 }}
         transition={{ duration: 0.8, ease: [0.22, 1, 0.36, 1] }}
@@ -189,6 +408,9 @@ export default function Navbar() {
                 >
                   <Link 
                     to={link.path}
+                    onClick={() => {
+                      if (link.hasMegaMenu) setIsMegaMenuOpen(false);
+                    }}
                     className={`text-[10px] font-medium uppercase tracking-[0.4em] transition-all duration-500 py-2 flex items-center gap-1 ${navLinkColor}`}
                   >
                     {link.name}
@@ -403,40 +625,72 @@ export default function Navbar() {
             exit={{ opacity: 0, y: -10 }}
             onMouseEnter={() => setIsMegaMenuOpen(true)}
             onMouseLeave={() => setIsMegaMenuOpen(false)}
-            className="fixed top-[72px] left-0 right-0 bg-white/95 backdrop-blur-xl border-b border-gray-100 shadow-2xl py-12 z-[90]"
+            style={{
+              top: `${navBottom}px`,
+              maxHeight: `${megaMenuLayout.maxPanelHeight}px`,
+              paddingTop: `${megaMenuLayout.verticalPadding}px`,
+              paddingBottom: `${megaMenuLayout.verticalPadding}px`,
+            }}
+            className={`fixed left-0 right-0 bg-white/95 backdrop-blur-xl border-b border-gray-100 shadow-2xl z-[90] overflow-x-hidden ${
+              megaMenuLayout.needsScroll ? 'overflow-y-auto' : 'overflow-y-hidden'
+            }`}
           >
-            <div className="max-w-7xl mx-auto px-8">
-              <div className="grid grid-cols-4 gap-8">
-                {categories.map((category) => (
-                  <Link 
-                    key={category.id}
-                    to={`/products?category=${category.name}`}
-                    className="group block"
-                  >
-                    <div className="relative aspect-[4/5] rounded-2xl overflow-hidden mb-4">
-                      <img 
-                        src={category.image || 'https://picsum.photos/seed/category/400/500'} 
-                        alt={category.name}
-                        className="w-full h-full object-cover transition-transform duration-700 group-hover:scale-110"
-                      />
-                      <div className="absolute inset-0 bg-black/20 group-hover:bg-black/40 transition-colors duration-500" />
-                      <div className="absolute inset-0 flex items-center justify-center">
-                        <span className="text-white font-bold text-lg tracking-widest uppercase opacity-0 group-hover:opacity-100 transition-opacity duration-500">
-                          Explore
-                        </span>
+            <div
+              className="mx-auto"
+              style={{
+                maxWidth: `${megaMenuLayout.maxContainerWidth}px`,
+                paddingLeft: `${megaMenuLayout.horizontalPadding}px`,
+                paddingRight: `${megaMenuLayout.horizontalPadding}px`,
+              }}
+            >
+              {categories.length > 0 ? (
+                <div
+                  className="grid justify-center"
+                  style={{
+                    gridTemplateColumns: `repeat(${megaMenuLayout.columns}, minmax(0, ${megaMenuLayout.tileWidth}px))`,
+                    gap: `${megaMenuLayout.gap}px`,
+                  }}
+                >
+                  {categories.map((category) => (
+                    <Link
+                      key={category.id}
+                      to={`/products?category=${category.name}`}
+                      onClick={() => setIsMegaMenuOpen(false)}
+                      className="group block w-full min-w-0"
+                    >
+                      <div
+                        className="relative aspect-[4/5] rounded-2xl overflow-hidden"
+                        style={{ marginBottom: `${megaMenuLayout.labelMargin}px` }}
+                      >
+                        <img
+                          src={category.image || 'https://picsum.photos/seed/category/400/500'}
+                          alt={category.name}
+                          className="w-full h-full object-cover transition-transform duration-700 group-hover:scale-110"
+                        />
+                        <div className="absolute inset-0 bg-black/20 group-hover:bg-black/40 transition-colors duration-500" />
+                        <div className="absolute inset-0 flex items-center justify-center">
+                          <span
+                            className="text-white font-bold tracking-widest uppercase opacity-0 group-hover:opacity-100 transition-opacity duration-500"
+                            style={{ fontSize: `${megaMenuLayout.exploreFontSize}px` }}
+                          >
+                            Explore
+                          </span>
+                        </div>
                       </div>
-                    </div>
-                    <h4 className="text-sm font-bold tracking-widest uppercase text-center group-hover:text-black transition-colors">
-                      {category.name}
-                    </h4>
-                  </Link>
-                ))}
-                {categories.length === 0 && (
-                  <div className="col-span-4 text-center py-12">
-                    <p className="text-gray-400">No collections available.</p>
-                  </div>
-                )}
-              </div>
+                      <h4
+                        className="font-bold tracking-widest uppercase text-center leading-snug line-clamp-2 group-hover:text-black transition-colors"
+                        style={{ fontSize: `${megaMenuLayout.labelFontSize}px` }}
+                      >
+                        {category.name}
+                      </h4>
+                    </Link>
+                  ))}
+                </div>
+              ) : (
+                <div className="text-center py-12">
+                  <p className="text-gray-400">No collections available.</p>
+                </div>
+              )}
             </div>
           </motion.div>
         )}
@@ -533,6 +787,7 @@ export default function Navbar() {
                     <Link
                       key={link.name}
                       to={link.path}
+                      onClick={() => setIsMobileMenuOpen(false)}
                       className="block text-2xl font-bold tracking-tight hover:text-gray-600 transition-colors"
                     >
                       {link.name}
@@ -542,16 +797,28 @@ export default function Navbar() {
 
                 <div className="space-y-6">
                   <p className="text-[10px] font-bold text-gray-400 uppercase tracking-[0.2em]">Categories</p>
-                  <div className="grid grid-cols-2 gap-4">
+                  <div
+                    className="grid gap-3"
+                    style={{
+                      gridTemplateColumns: `repeat(${categories.length > BASELINE_MAX_CATEGORIES ? 3 : 2}, minmax(0, 1fr))`,
+                    }}
+                  >
                     {categories.map((cat) => (
                       <Link 
                         key={cat.id}
                         to={`/products?category=${cat.name}`}
+                        onClick={() => setIsMobileMenuOpen(false)}
                         className="relative aspect-square rounded-xl overflow-hidden group"
                       >
                         <img src={cat.image || 'https://picsum.photos/seed/category/400/400'} alt={cat.name} className="w-full h-full object-cover" />
-                        <div className="absolute inset-0 bg-black/30 flex items-center justify-center">
-                          <span className="text-white text-xs font-bold uppercase tracking-widest">{cat.name}</span>
+                        <div className="absolute inset-0 bg-black/30 flex items-center justify-center p-1.5">
+                          <span
+                            className={`text-white font-bold uppercase tracking-widest text-center leading-tight line-clamp-2 ${
+                              categories.length > BASELINE_MAX_CATEGORIES ? 'text-[10px]' : 'text-xs'
+                            }`}
+                          >
+                            {cat.name}
+                          </span>
                         </div>
                       </Link>
                     ))}

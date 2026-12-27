@@ -27,6 +27,10 @@ import {
   ServiceAuthenticatedRequest,
 } from './ewitySyncAuth.js';
 import { redactSensitiveText } from './ewitySyncProxyClient.js';
+import {
+  generateEwityConnectionCode,
+  type GeneratedEwityConnectCode,
+} from './ewityConnectService.js';
 
 export interface EwityInternalRouterDeps {
   authDeps?: EwitySyncAuthDeps;
@@ -71,6 +75,10 @@ export interface EwityInternalRouterDeps {
     target: string,
     metadata?: Record<string, unknown>
   ) => Promise<void>;
+  generateConnectionCodeFn?: (params: {
+    actorUid: string;
+    actorEmail?: string | null;
+  }) => Promise<GeneratedEwityConnectCode>;
 }
 
 function sendInternalPaymentError(res: Response, err: unknown) {
@@ -175,6 +183,7 @@ export function createEwityInternalRouter(deps: EwityInternalRouterDeps = {}) {
         Record<string, unknown>
       >);
   const writeAuditLogFn = deps.writeAuditLogFn || defaultWriteAuditLog;
+  const generateConnectionCodeFn = deps.generateConnectionCodeFn || generateEwityConnectionCode;
 
   router.use(requireCaller);
 
@@ -414,6 +423,38 @@ export function createEwityInternalRouter(deps: EwityInternalRouterDeps = {}) {
       res.json(result);
     } catch (err) {
       sendInternalPaymentError(res, err);
+    }
+  });
+
+  router.post('/connection-code', async (req: ServiceAuthenticatedRequest, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const actor = req.ewityActor!;
+    try {
+      const generated = await generateConnectionCodeFn({
+        actorUid: actor.uid,
+        actorEmail: actor.email,
+      });
+
+      // Never record plaintext pairing code or hash in audit logs
+      await writeAuditLogFn(
+        actor.uid,
+        actor.email,
+        'ewity.connect_code.generated',
+        'ewity_connect_codes',
+        {
+          expiresAt: generated.expiresAt,
+          expiresInSeconds: generated.expiresInSeconds,
+          externalAccountId: generated.externalAccountId,
+        }
+      );
+
+      res.status(201).json(generated);
+    } catch (err) {
+      const formatted = formatAdminFirestoreError(err);
+      res.status(formatted.status).json({
+        error: redactSensitiveText(formatted.message),
+        code: formatted.code,
+      });
     }
   });
 

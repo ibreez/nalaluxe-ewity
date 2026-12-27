@@ -23,6 +23,10 @@ import {
   redactSensitiveText,
 } from './ewitySyncProxyClient.js';
 import { isValidId } from './validation.js';
+import {
+  generateEwityConnectionCode,
+  type GeneratedEwityConnectCode,
+} from './ewityConnectService.js';
 
 export interface EwityAdminRouterDeps {
   requireAdminMiddleware?: RequestHandler;
@@ -36,6 +40,10 @@ export interface EwityAdminRouterDeps {
     metadata?: Record<string, unknown>
   ) => Promise<void>;
   sendPaymentErrorFn?: (res: Response, err: unknown) => unknown;
+  generateConnectionCodeFn?: (params: {
+    actorUid: string;
+    actorEmail?: string | null;
+  }) => Promise<GeneratedEwityConnectCode>;
 }
 
 function sendProxyError(res: Response, err: unknown): boolean {
@@ -99,6 +107,7 @@ export function createEwityAdminRouter(deps: EwityAdminRouterDeps = {}) {
   const proxyClient = deps.proxyClient || ewitySyncProxyClient;
   const writeAuditLog = deps.writeAuditLogFn || defaultWriteAuditLog;
   const sendPaymentError = deps.sendPaymentErrorFn || defaultSendPaymentError;
+  const generateConnectionCodeFn = deps.generateConnectionCodeFn || generateEwityConnectionCode;
 
   router.get('/integrations/ewity/status', requireAdmin, async (req: AuthenticatedRequest, res) => {
     if (isProxyModeFn()) {
@@ -442,6 +451,59 @@ export function createEwityAdminRouter(deps: EwityAdminRouterDeps = {}) {
       sendPaymentError(res, err);
     }
   });
+
+  router.post(
+    '/integrations/ewity/connection-code',
+    requireAdmin,
+    async (req: AuthenticatedRequest, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const actor = {
+        uid: req.authUser!.uid,
+        email: req.authUser!.email,
+      };
+
+      if (isProxyModeFn()) {
+        try {
+          const result = await proxyClient.generateConnectionCode(actor);
+          return res.status(201).json(result);
+        } catch (err) {
+          if (sendProxyError(res, err)) return;
+          return res.status(502).json({
+            error: 'Failed to generate Ewity connection code via ewity-sync.',
+            code: 'EWITY_SYNC_UNREACHABLE',
+          });
+        }
+      }
+
+      try {
+        const generated = await generateConnectionCodeFn({
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+        });
+
+        // Never record plaintext pairing code or hash in audit logs
+        await writeAuditLog(
+          actor.uid,
+          actor.email,
+          'ewity.connect_code.generated',
+          'ewity_connect_codes',
+          {
+            expiresAt: generated.expiresAt,
+            expiresInSeconds: generated.expiresInSeconds,
+            externalAccountId: generated.externalAccountId,
+          }
+        );
+
+        res.status(201).json(generated);
+      } catch (err) {
+        const formatted = formatAdminFirestoreError(err);
+        res.status(formatted.status).json({
+          error: redactSensitiveText(formatted.message),
+          code: formatted.code,
+        });
+      }
+    }
+  );
 
   return router;
 }

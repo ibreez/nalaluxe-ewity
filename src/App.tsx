@@ -25,6 +25,7 @@ import CategoryForm from './pages/admin/CategoryForm';
 import ErrorBoundary from './components/ErrorBoundary';
 import MiniCart from './components/MiniCart';
 import { useAuth } from './hooks/useAuth';
+import { StorefrontSettingsProvider } from './context/StorefrontSettingsContext';
 
 import Footer from './components/Footer';
 
@@ -41,6 +42,7 @@ export default function App() {
   }
 
   return (
+    <StorefrontSettingsProvider>
     <div className="min-h-screen bg-white font-sans text-black">
       <MiniCart />
       <Routes>
@@ -88,5 +90,6 @@ export default function App() {
           } />
         </Routes>
     </div>
+    </StorefrontSettingsProvider>
   );
 }

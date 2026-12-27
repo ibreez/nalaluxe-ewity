@@ -172,6 +172,25 @@
       },
       "required": ["type", "locationId", "status"]
     },
+    "EwityConnectCode": {
+      "title": "Ewity Connect Code",
+      "description": "Server-only hashed one-time pairing codes for official Ewity POS Connect Flow",
+      "type": "object",
+      "properties": {
+        "codeHash": { "type": "string" },
+        "createdByUid": { "type": "string" },
+        "createdByEmail": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "createdAtMs": { "type": "number" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "expiresAtMs": { "type": "number" },
+        "consumed": { "type": "boolean" },
+        "consumedAt": { "type": "string", "format": "date-time" },
+        "consumedAtMs": { "type": "number" },
+        "externalAccountId": { "type": "string" }
+      },
+      "required": ["codeHash", "createdByUid", "expiresAtMs", "consumed", "externalAccountId"]
+    },
     "WebhookEvent": {
       "title": "Webhook Event",
       "description": "Deduplicated record of verified inbound webhooks from Ewity and payment gateways",
@@ -455,6 +474,7 @@
     "settings/ewity_config": { "schema": "EwitySettings", "description": "Non-secret Ewity location config" },
     "settings/ewity_status": { "schema": "EwitySettings", "description": "Ewity sync status snapshot" },
     "ewity_sync_logs/{logId}": { "schema": "EwitySyncLog", "description": "Ewity sync run history" },
+    "ewity_connect_codes/{codeHash}": { "schema": "EwityConnectCode", "description": "Server-only SHA-256 hashed one-time Ewity Connect pairing codes" },
     "webhook_events/{eventId}": { "schema": "WebhookEvent", "description": "Deduplicated webhook event records" },
     "audit_logs/{logId}": { "schema": "AuditLog", "description": "Admin and integration audit logs" },
     "integration_locks/{lockId}": { "schema": "IntegrationLock", "description": "Background job locks" },
