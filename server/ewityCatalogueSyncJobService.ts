@@ -1667,6 +1667,7 @@ async function runFinalReconciliationPhase(ctx: {
             isActive: false,
             isAvailable: false,
             outOfStock: true,
+            stockState: 'out_of_stock',
             lastSyncedAt: FieldValue.serverTimestamp(),
             updatedAt: FieldValue.serverTimestamp(),
           },

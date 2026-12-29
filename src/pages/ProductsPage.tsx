@@ -12,7 +12,11 @@ import BannerDisplay from '../components/BannerDisplay';
 import Breadcrumbs from '../components/Breadcrumbs';
 
 import { Product, Category } from '../types';
-import { getProductImageUrl } from '../utils/productUtils';
+import {
+  evaluateProductAvailability,
+  getProductImageUrl,
+  isProductVisibleOnStorefront,
+} from '../utils/productUtils';
 import {
   FALLBACK_DEFAULT_PRODUCT_IMAGE,
   useStorefrontSettings,
@@ -87,8 +91,9 @@ export default function ProductsPage() {
   const sortParam = searchParams.get('sort') || 'newest';
 
   const products = useMemo(() => {
-    // Exclude deactivated products (e.g. removed in Ewity POS) from the public storefront
-    let productsData = allProducts.filter(p => p.isActive !== false);
+    // Exclude inactive, online-disabled, and unverified Ewity products from the public storefront.
+    // Online-enabled out-of-stock products remain visible with purchase disabled.
+    let productsData = allProducts.filter((p) => isProductVisibleOnStorefront(p));
 
     if (category !== 'All') {
       const selectedCat = categories.find(c => c.id === category || c.name === category);
@@ -127,7 +132,7 @@ export default function ProductsPage() {
       const q = searchTerm.toLowerCase();
       const filteredSuggestions = allProducts
         .filter(p =>
-          p.isActive !== false &&
+          isProductVisibleOnStorefront(p) &&
           (p.name.toLowerCase().includes(q) || p.description?.toLowerCase().includes(q))
         )
         .slice(0, 5);
@@ -212,6 +217,9 @@ export default function ProductsPage() {
   const handleAddToCart = (e: React.MouseEvent, product: Product) => {
     e.preventDefault();
     e.stopPropagation();
+    if (!evaluateProductAvailability(product, 1).purchasable) {
+      return;
+    }
     dispatch(addToCart({
       id: product.id,
       name: product.name,
@@ -584,6 +592,8 @@ export default function ProductsPage() {
             >
               {filteredProducts.map((product) => {
                 const discount = product.salePrice ? Math.round(((product.price - product.salePrice) / product.price) * 100) : 0;
+                const availability = evaluateProductAvailability(product, 1);
+                const isPurchasable = availability.purchasable;
                 
                 return (
                   <motion.div 
@@ -647,7 +657,12 @@ export default function ProductsPage() {
 
                         {/* Minimalist Badges (Top Left) */}
                         <div className="absolute top-3 left-3 sm:top-4 sm:left-4 z-10 flex flex-col gap-2">
-                          {product.isTrending && !product.salePrice && (
+                          {!isPurchasable && (
+                            <span className="text-[7px] sm:text-[8px] font-montserrat font-semibold uppercase tracking-[0.25em] text-red-700 border border-red-200/70 px-2 py-0.5 rounded-full bg-white/90 backdrop-blur-lg shadow-sm">
+                              Out of Stock
+                            </span>
+                          )}
+                          {isPurchasable && product.isTrending && !product.salePrice && (
                             <span className="text-[7px] sm:text-[8px] font-montserrat font-medium uppercase tracking-[0.3em] text-slate-700 border border-white/30 px-2 py-0.5 rounded-full bg-white/60 backdrop-blur-lg shadow-sm">
                               Trending
                             </span>
@@ -661,12 +676,24 @@ export default function ProductsPage() {
 
                         {/* Add to Cart Slide-up (Desktop Only) */}
                         <div className="hidden sm:block absolute inset-x-0 bottom-4 px-6 translate-y-12 opacity-0 invisible group-hover:translate-y-0 group-hover:opacity-100 group-hover:visible transition-all duration-700 ease-[0.22, 1, 0.36, 1] z-20">
-                          <button 
+                          <button
+                            type="button"
+                            disabled={!isPurchasable}
                             onClick={(e) => handleAddToCart(e, product)}
-                            className="w-full bg-black/90 backdrop-blur-md text-white py-3.5 rounded-full font-montserrat font-bold text-[9px] uppercase tracking-[0.3em] flex items-center justify-center gap-2 hover:bg-black transition-all shadow-2xl"
+                            className={`w-full backdrop-blur-md py-3.5 rounded-full font-montserrat font-bold text-[9px] uppercase tracking-[0.3em] flex items-center justify-center gap-2 transition-all shadow-2xl ${
+                              isPurchasable
+                                ? 'bg-black/90 text-white hover:bg-black'
+                                : 'bg-white/90 text-slate-400 border border-slate-200 cursor-not-allowed'
+                            }`}
                           >
-                            <Plus size={12} strokeWidth={2} />
-                            Quick Add
+                            {isPurchasable ? (
+                              <>
+                                <Plus size={12} strokeWidth={2} />
+                                Quick Add
+                              </>
+                            ) : (
+                              'Out of Stock'
+                            )}
                           </button>
                         </div>
                       </div>

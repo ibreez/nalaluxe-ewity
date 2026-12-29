@@ -190,3 +190,22 @@ export function normalizeProductImages(images: (ProductImage | string)[] | undef
   if (!images) return [];
   return images.map((img) => (typeof img === 'string' ? { url: img } : img));
 }
+
+export {
+  evaluateProductAvailability,
+  evaluateStockState,
+  evaluateVariantAvailability,
+  getProductOnlineEligibility,
+  isEwityProduct,
+  isProductPurchasable,
+  isProductVisibleOnStorefront,
+  parseExplicitBoolean,
+} from '../../shared/productAvailability';
+export type {
+  EffectiveAvailabilityStatus,
+  EvaluatedAvailability,
+  OnlineEligibilityState,
+  ProductAvailabilityLike,
+  StockAvailabilityState,
+  VariantAvailabilityLike,
+} from '../../shared/productAvailability';

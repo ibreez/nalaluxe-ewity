@@ -17,7 +17,10 @@ export interface Variant {
   stock: number;
   hasStockCount?: boolean;
   available?: boolean;
+  onlineEnabled?: boolean | null;
   outOfStock?: boolean;
+  isActive?: boolean;
+  stockState?: 'in_stock' | 'out_of_stock' | 'unknown';
   unit?: string | null;
   taxes?: any[] | null;
   image?: string | null;
@@ -50,6 +53,7 @@ export interface Product {
   updatedAt?: any;
   stock: number;
   hasStockCount?: boolean;
+  stockState?: 'in_stock' | 'out_of_stock' | 'unknown';
   attributes?: Attribute[];
   variants?: Variant[];
   relatedProductIds?: string[];
@@ -70,6 +74,7 @@ export interface Product {
   unit?: string | null;
   taxInfo?: any | null;
   isActive?: boolean;
+  onlineEnabled?: boolean | null;
   isAvailable?: boolean;
   outOfStock?: boolean;
   ewityProductId?: string | null;

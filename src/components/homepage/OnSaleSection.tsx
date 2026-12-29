@@ -4,7 +4,7 @@ import { Link } from 'react-router-dom';
 import { ArrowRight, Tag } from 'lucide-react';
 
 import { Product } from '../../types';
-import { getProductImageUrl } from '../../utils/productUtils';
+import { getProductImageUrl, isProductPurchasable } from '../../utils/productUtils';
 import {
   FALLBACK_DEFAULT_PRODUCT_IMAGE,
   useStorefrontSettings,
@@ -104,7 +104,12 @@ export default function OnSaleSection({ items }: OnSaleSectionProps) {
                     </>
                   );
                 })()}
-                <div className="absolute top-3 left-3 sm:top-4 sm:left-4 z-10">
+                <div className="absolute top-3 left-3 sm:top-4 sm:left-4 z-10 flex flex-col gap-1.5">
+                  {!isProductPurchasable(item.product) && (
+                    <span className="text-[7px] sm:text-[8px] font-montserrat font-semibold uppercase tracking-[0.25em] text-red-700 border border-red-200/70 px-2 py-0.5 rounded-full bg-white/90 backdrop-blur-lg shadow-sm">
+                      Out of Stock
+                    </span>
+                  )}
                   <span className="text-[7px] sm:text-[8px] font-montserrat font-medium uppercase tracking-[0.3em] text-red-500 border border-white/30 px-2 py-0.5 rounded-full bg-white/60 backdrop-blur-lg shadow-sm">
                     {Math.round((1 - (item.product.salePrice || 0) / item.product.price) * 100)}% Off
                   </span>

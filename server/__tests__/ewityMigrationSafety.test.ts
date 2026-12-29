@@ -101,6 +101,7 @@ const SAMPLE_PRODUCTS: MockDocRecord[] = [
       salePrice: 950,
       stock: 5,
       isActive: true,
+      onlineEnabled: true,
       isAvailable: true,
       syncSource: 'ewity',
       ewityProductId: 'ew_prod_1',
@@ -112,6 +113,7 @@ const SAMPLE_PRODUCTS: MockDocRecord[] = [
           stock: 3,
           hasStockCount: true,
           available: true,
+          onlineEnabled: true,
           ewityVariantId: 'ew_var_m',
           attributes: { Color: 'Black', Size: 'M' },
         },
@@ -121,6 +123,7 @@ const SAMPLE_PRODUCTS: MockDocRecord[] = [
           stock: 0,
           hasStockCount: true,
           available: true,
+          onlineEnabled: true,
           outOfStock: true,
           ewityVariantId: 'ew_var_l',
           attributes: { Color: 'Black', Size: 'L' },
@@ -359,7 +362,7 @@ test('3. Proxy mode still detects price changes, insufficient stock, and unavail
   assert.equal(result.lines[0].priceChanged, true);
   assert.ok(result.errors.some((e) => e.includes('updated from MVR 900.00 to MVR 980.00')));
   assert.equal(result.lines[1].available, false);
-  assert.ok(result.errors.some((e) => e.includes('Insufficient stock for Silk Evening Dress')));
+  assert.ok(result.errors.some((e) => e.includes('Silk Evening Dress') && e.toLowerCase().includes('out of stock')));
   assert.equal(result.lines[2].available, false);
   assert.ok(result.errors.some((e) => e.includes('no longer available')));
 });

@@ -12,7 +12,14 @@ import ReviewSection from '../components/ReviewSection';
 import Breadcrumbs from '../components/Breadcrumbs';
 
 import { Product, Category, ProductImage } from '../types';
-import { getAllProductImages, getProductImageUrl, getVariantImageUrl } from '../utils/productUtils';
+import {
+  evaluateProductAvailability,
+  evaluateVariantAvailability,
+  getAllProductImages,
+  getProductImageUrl,
+  getVariantImageUrl,
+  isProductVisibleOnStorefront,
+} from '../utils/productUtils';
 import {
   FALLBACK_DEFAULT_PRODUCT_IMAGE,
   useStorefrontSettings,
@@ -101,21 +108,12 @@ export default function ProductDetailPage() {
   }, [product, failedImages, selectedVariant, selectedAttributes]);
 
   const currentPrice = selectedVariant?.price || product?.salePrice || product?.price || 0;
-  const currentStock = selectedVariant ? selectedVariant.stock : product?.stock || 0;
-  const isEwityAvailable =
-    product?.syncSource === 'ewity' &&
-    product?.isActive !== false &&
-    product?.isAvailable !== false &&
-    product?.outOfStock === false;
-  const isOutOfStock = product?.isActive === false
-    ? true
-    : selectedVariant
-      ? product?.syncSource === 'ewity' && selectedVariant.stock <= 0
-        ? selectedVariant.available === false || selectedVariant.outOfStock === true
-        : selectedVariant.stock === 0
-      : isEwityAvailable
-        ? false
-        : currentStock === 0;
+  const availability = selectedVariant
+    ? evaluateVariantAvailability(product, selectedVariant, 1)
+    : evaluateProductAvailability(product, 1);
+  const isOutOfStock = !availability.purchasable;
+  const unavailableLabel =
+    availability.status === 'out_of_stock' ? 'Out of Stock' : 'Currently Unavailable';
 
   useEffect(() => {
     if (product?.attributes) {
@@ -192,7 +190,10 @@ export default function ProductDetailPage() {
           for (const rid of product.relatedProductIds) {
             const rSnap = await getDoc(doc(db, 'products', rid));
             if (rSnap.exists()) {
-              products.push({ id: rSnap.id, ...rSnap.data() } as Product);
+              const candidate = { id: rSnap.id, ...rSnap.data() } as Product;
+              if (isProductVisibleOnStorefront(candidate)) {
+                products.push(candidate);
+              }
             }
           }
           setRelatedProducts(products);
@@ -205,7 +206,7 @@ export default function ProductDetailPage() {
           const qSnap = await getDocs(q);
           const products = qSnap.docs
             .map(doc => ({ id: doc.id, ...doc.data() } as Product))
-            .filter(p => p.id !== product.id && p.category !== product.category && p.isActive !== false)
+            .filter(p => p.id !== product.id && p.category !== product.category && isProductVisibleOnStorefront(p))
             .slice(0, 3);
           setRelatedProducts(products);
         }
@@ -217,7 +218,7 @@ export default function ProductDetailPage() {
   }, [product?.id, product?.category]);
 
   const handleAddToCart = () => {
-    if (!product) return;
+    if (!product || isOutOfStock) return;
     
     const variantData: Record<string, any> = { ...selectedAttributes };
     if (selectedVariant?.sku) {
@@ -261,10 +262,26 @@ export default function ProductDetailPage() {
     </div>
   );
   
+
+
   if (!product) return (
     <div className="h-screen flex flex-col items-center justify-center bg-luxury-bg space-y-8">
       <p className="text-slate-400 font-serif italic">The piece could not be located.</p>
       <button onClick={() => navigate('/products')} className="text-[10px] font-bold uppercase tracking-[0.3em] border-b border-black pb-2">Return to Collection</button>
+    </div>
+  );
+
+  if (!evaluateProductAvailability(product, 1).visibleOnStorefront) return (
+    <div className="h-screen flex flex-col items-center justify-center bg-luxury-bg space-y-8 px-6 text-center">
+      <p className="text-slate-500 font-serif italic text-lg">
+        This piece is currently unavailable for online purchase.
+      </p>
+      <button
+        onClick={() => navigate('/products')}
+        className="text-[10px] font-bold uppercase tracking-[0.3em] border-b border-black pb-2"
+      >
+        Return to Collection
+      </button>
     </div>
   );
 
@@ -363,7 +380,11 @@ export default function ProductDetailPage() {
                 <div className="flex items-center gap-3">
                   <span className="text-[10px] uppercase tracking-[0.3em] text-luxury-gold font-semibold">{categoryName}</span>
                   <div className="h-px w-8 bg-luxury-gold/30" />
-                  <span className="text-[10px] font-serif italic text-slate-400 lowercase">Available for immediate delivery</span>
+                  <span className="text-[10px] font-serif italic text-slate-400 lowercase">
+                    {availability.purchasable
+                      ? 'Available for immediate delivery'
+                      : unavailableLabel}
+                  </span>
                 </div>
                 
                 <h1 className="text-4xl sm:text-6xl font-light tracking-tight text-luxury-ink leading-[1.1] font-sans uppercase">
@@ -411,7 +432,19 @@ export default function ProductDetailPage() {
                               </span>
                             </div>
                             <span className="text-[9px] uppercase tracking-widest text-slate-300 opacity-0 group-hover:opacity-100 transition-opacity">
-                              In Stock
+                              {(() => {
+                                if (!product.variants || product.variants.length === 0) {
+                                  return availability.purchasable ? 'In Stock' : unavailableLabel;
+                                }
+                                const matchingVariants = product.variants.filter(
+                                  (v) => v.attributes?.[attr.name] === val.name
+                                );
+                                if (matchingVariants.length === 0) return unavailableLabel;
+                                const anyAvailable = matchingVariants.some(
+                                  (v) => evaluateVariantAvailability(product, v, 1).purchasable
+                                );
+                                return anyAvailable ? 'In Stock' : 'Out of Stock';
+                              })()}
                             </span>
                           </button>
                         ))}
@@ -448,7 +481,7 @@ export default function ProductDetailPage() {
                           : 'bg-black text-white hover:bg-luxury-gold'
                     }`}
                   >
-                    {isOutOfStock ? 'Currently Unavailable' : isAcquired ? 'Confirmed' : 'Acquire this piece'}
+                    {isOutOfStock ? unavailableLabel : isAcquired ? 'Confirmed' : 'Acquire this piece'}
                   </motion.button>
                   <button
                     onClick={handleWishlist}
@@ -640,7 +673,7 @@ export default function ProductDetailPage() {
           disabled={isOutOfStock}
           className={`w-full py-5 text-[11px] uppercase tracking-[0.3em] transition-all duration-700 ${isOutOfStock ? 'bg-slate-100 text-slate-400' : 'bg-black text-white active:bg-luxury-gold'}`}
         >
-          {isOutOfStock ? 'Unavailable' : 'Acquire Piece'}
+          {isOutOfStock ? unavailableLabel : 'Acquire Piece'}
         </button>
       </div>
     </div>

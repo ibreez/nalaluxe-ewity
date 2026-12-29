@@ -22,6 +22,10 @@ import {
   renewDistributedLease,
   startLeaseHeartbeat,
 } from './db/distributedLease.js';
+import {
+  parseExplicitBoolean,
+  StockAvailabilityState,
+} from '../shared/productAvailability.js';
 
 export type SyncType = 'full' | 'incremental' | 'webhook' | 'manual';
 
@@ -817,9 +821,10 @@ function extractPrice(raw: Record<string, unknown>): number {
   );
 }
 
-function extractStockInfo(raw: Record<string, unknown>): {
+export function extractStockInfo(raw: Record<string, unknown>): {
   stock: number;
   hasStockCount: boolean;
+  stockState: StockAvailabilityState;
 } {
   const inventory =
     raw.inventory && typeof raw.inventory === 'object' && !Array.isArray(raw.inventory)
@@ -841,42 +846,91 @@ function extractStockInfo(raw: Record<string, unknown>): {
     inventory?.stock_count ??
     inventory?.on_hand;
 
-  if (rawStock === undefined || rawStock === null || rawStock === '') {
-    return { stock: 0, hasStockCount: false };
+  if (
+    rawStock === undefined ||
+    rawStock === null ||
+    (typeof rawStock === 'string' && rawStock.trim() === '')
+  ) {
+    return { stock: 0, hasStockCount: false, stockState: 'unknown' };
   }
   const parsed = toFiniteNumber(rawStock, Number.NaN);
   if (!Number.isFinite(parsed)) {
-    return { stock: 0, hasStockCount: false };
+    return { stock: 0, hasStockCount: false, stockState: 'unknown' };
   }
-  return { stock: Math.max(0, parsed), hasStockCount: true };
+  return {
+    stock: parsed,
+    hasStockCount: true,
+    stockState: parsed > 0 ? 'in_stock' : 'out_of_stock',
+  };
 }
 
 function extractStock(raw: Record<string, unknown>): number {
   return extractStockInfo(raw).stock;
 }
 
-function extractAvailability(raw: Record<string, unknown>): {
+export function extractAvailability(
+  raw: Record<string, unknown>,
+  stockInfo?: { stock: number; hasStockCount: boolean },
+  fallbackOnlineEnabled?: boolean | null
+): {
   available: boolean;
+  onlineEnabled: boolean | null;
   outOfStock: boolean;
+  explicitlyOutOfStock: boolean;
   isActive: boolean;
+  stockState: StockAvailabilityState;
 } {
-  const isActive =
-    raw.active === undefined
-      ? raw.is_active === undefined
-        ? true
-        : Boolean(raw.is_active)
-      : Boolean(raw.active);
+  let isActive = true;
+  if ('active' in raw && raw.active !== undefined) {
+    const parsedActive = parseExplicitBoolean(raw.active);
+    isActive = parsedActive !== null ? parsedActive : false;
+  } else if ('is_active' in raw && raw.is_active !== undefined) {
+    const parsedIsActive = parseExplicitBoolean(raw.is_active);
+    isActive = parsedIsActive !== null ? parsedIsActive : false;
+  }
 
-  const outOfStock = Boolean(raw.out_of_stock);
-  const available =
-    raw.available === undefined ? isActive && !outOfStock : Boolean(raw.available);
+  // Online-platform eligibility is strictly derived from Ewity's `available` field.
+  // Missing, null, or unrecognized values fail closed as `null` (unknown) — never assumed true.
+  let onlineEnabled: boolean | null = null;
+  if ('available' in raw && raw.available !== undefined) {
+    onlineEnabled = parseExplicitBoolean(raw.available);
+  } else if (fallbackOnlineEnabled !== undefined) {
+    onlineEnabled = fallbackOnlineEnabled;
+  }
 
-  return { available, outOfStock, isActive };
+  const hasOutOfStockField =
+    'out_of_stock' in raw && raw.out_of_stock !== undefined && raw.out_of_stock !== null;
+  const parsedOutOfStock = hasOutOfStockField ? parseExplicitBoolean(raw.out_of_stock) : null;
+  const unrecognizedOutOfStock = hasOutOfStockField && parsedOutOfStock === null;
+  const explicitlyOutOfStock = parsedOutOfStock === true || unrecognizedOutOfStock;
+
+  const resolvedStock = stockInfo ?? extractStockInfo(raw);
+  const stockDepleted = resolvedStock.hasStockCount && resolvedStock.stock <= 0;
+  const outOfStock = explicitlyOutOfStock || stockDepleted;
+  const stockState: StockAvailabilityState = outOfStock
+    ? 'out_of_stock'
+    : resolvedStock.hasStockCount
+      ? 'in_stock'
+      : 'unknown';
+
+  // Effective buyability: active lifecycle + explicitly enabled online + not out of stock.
+  // `available: true` in Ewity never overrides `out_of_stock: true` or depleted tracked stock.
+  const available = isActive && onlineEnabled === true && !outOfStock;
+
+  return {
+    available,
+    onlineEnabled,
+    outOfStock,
+    explicitlyOutOfStock,
+    isActive,
+    stockState,
+  };
 }
 
 function normalizeVariant(
   rawVariant: Record<string, unknown>,
-  parentAttrNames?: { attr1: string | null; attr2: string | null; attr3: string | null }
+  parentAttrNames?: { attr1: string | null; attr2: string | null; attr3: string | null },
+  parentOnlineEnabled?: boolean | null
 ) {
   const ewityVariantId = toStringOrNull(rawVariant.id ?? rawVariant.variant_id);
   const name = toStringOrNull(
@@ -891,8 +945,15 @@ function normalizeVariant(
     (ewityVariantId ? `EWT-${ewityVariantId}` : '');
   const barcode = toStringOrNull(rawVariant.barcode);
   const price = extractPrice(rawVariant);
-  const { stock, hasStockCount } = extractStockInfo(rawVariant);
-  const { available, outOfStock } = extractAvailability(rawVariant);
+  const stockInfo = extractStockInfo(rawVariant);
+  const { stock, hasStockCount } = stockInfo;
+  const {
+    available,
+    onlineEnabled,
+    outOfStock,
+    isActive,
+    stockState,
+  } = extractAvailability(rawVariant, stockInfo, parentOnlineEnabled);
 
   const rawAttrs = rawVariant.attributes;
   const attributes: Record<string, string> = {};
@@ -949,8 +1010,11 @@ function normalizeVariant(
     price: price > 0 ? price : null,
     stock,
     hasStockCount,
+    stockState,
     available,
+    onlineEnabled,
     outOfStock,
+    isActive,
     attributes,
     unit: toStringOrNull(
       rawVariant.unit ??
@@ -1274,6 +1338,9 @@ export async function upsertEwityProduct(
 
   seenEwityProductIds.add(ewityProductId);
 
+  const productStockInfo = extractStockInfo(rawProduct);
+  const productAvailability = extractAvailability(rawProduct, productStockInfo);
+
   const rawVariants = Array.isArray(rawProduct.variants)
     ? (rawProduct.variants as Array<Record<string, unknown>>)
     : [];
@@ -1283,7 +1350,7 @@ export async function upsertEwityProduct(
     attr3: toStringOrNull(rawProduct.attr_name_3),
   };
   const normalizedVariants = rawVariants.map((v) =>
-    normalizeVariant(v, parentAttrNames)
+    normalizeVariant(v, parentAttrNames, productAvailability.onlineEnabled)
   );
 
   const resolvedProductName =
@@ -1315,9 +1382,7 @@ export async function upsertEwityProduct(
       basePrice = Math.min(...positivePrices);
     }
   }
-  const { available, outOfStock, isActive } = extractAvailability(rawProduct);
 
-  const productStockInfo = extractStockInfo(rawProduct);
   const variantsHaveStockCount = normalizedVariants.some((v) => v.hasStockCount);
   const hasStockCount =
     normalizedVariants.length > 0
@@ -1326,9 +1391,41 @@ export async function upsertEwityProduct(
   const totalStock =
     normalizedVariants.length > 0
       ? variantsHaveStockCount
-        ? normalizedVariants.reduce((sum, v) => sum + v.stock, 0)
+        ? normalizedVariants
+            .filter((v) => v.hasStockCount)
+            .reduce((sum, v) => sum + v.stock, 0)
         : productStockInfo.stock
       : productStockInfo.stock;
+
+  const isActive = productAvailability.isActive;
+  const onlineEnabled = productAvailability.onlineEnabled;
+  const eligibleActiveVariants = normalizedVariants.filter(
+    (v) => v.isActive && v.onlineEnabled === true
+  );
+  const outOfStock =
+    normalizedVariants.length > 0
+      ? productAvailability.explicitlyOutOfStock
+        ? true
+        : eligibleActiveVariants.some((v) => !v.outOfStock)
+          ? false
+          : eligibleActiveVariants.length > 0 || normalizedVariants.every((v) => v.outOfStock)
+            ? true
+            : productAvailability.outOfStock
+      : productAvailability.outOfStock;
+  const stockState: StockAvailabilityState = outOfStock
+    ? 'out_of_stock'
+    : normalizedVariants.length > 0
+      ? normalizedVariants.some((v) => v.stockState === 'in_stock')
+        ? 'in_stock'
+        : productStockInfo.hasStockCount
+          ? productStockInfo.stockState
+          : 'unknown'
+      : productAvailability.stockState;
+  const available =
+    isActive &&
+    onlineEnabled === true &&
+    !outOfStock &&
+    (normalizedVariants.length === 0 || normalizedVariants.some((v) => v.available));
 
   const codes = (rawProduct.codes as Record<string, unknown> | undefined) || {};
   const sku = toStringOrNull(rawProduct.sku ?? codes.sku ?? normalizedVariants[0]?.sku);
@@ -1427,6 +1524,7 @@ export async function upsertEwityProduct(
             : canonicalData.category || 'uncategorized',
         stock: totalStock,
         hasStockCount,
+        stockState,
         variants: safeCanonicalVariants,
         sku,
         barcode,
@@ -1434,6 +1532,7 @@ export async function upsertEwityProduct(
         unit,
         taxInfo,
         isActive,
+        onlineEnabled,
         isAvailable: available,
         outOfStock,
         ewityProductId,
@@ -1506,6 +1605,7 @@ export async function upsertEwityProduct(
       ...(normalizedImageDocs.length > 0 ? { imageSource: 'ewity' } : {}),
       stock: totalStock,
       hasStockCount,
+      stockState,
       isTrending: false,
       attributes: [],
       variants: normalizedVariants,
@@ -1515,6 +1615,7 @@ export async function upsertEwityProduct(
       unit,
       taxInfo,
       isActive,
+      onlineEnabled,
       isAvailable: available,
       outOfStock,
       ewityProductId,
@@ -1553,6 +1654,7 @@ export async function upsertEwityProduct(
     category: categoryId !== 'uncategorized' ? categoryId : existingData.category || 'uncategorized',
     stock: totalStock,
     hasStockCount,
+    stockState,
     variants: safeVariants,
     sku,
     barcode,
@@ -1560,6 +1662,7 @@ export async function upsertEwityProduct(
     unit,
     taxInfo,
     isActive,
+    onlineEnabled,
     isAvailable: available,
     outOfStock,
     ...(typeof existingData.slug !== 'string' ||
@@ -1864,6 +1967,7 @@ export async function runFullCatalogueSync(
               isActive: false,
               isAvailable: false,
               outOfStock: true,
+              stockState: 'out_of_stock',
               lastSyncedAt: FieldValue.serverTimestamp(),
               updatedAt: FieldValue.serverTimestamp(),
             },
@@ -2097,30 +2201,103 @@ export async function runIncrementalVariantLookup(
             let changed = false;
             const nextVariants = variants.map((v) => {
               const vid = toStringOrNull(v.ewityVariantId ?? v.id);
-              if (vid && missingVariantIds.has(vid) && (v.available !== false || v.outOfStock !== true)) {
+              if (
+                vid &&
+                missingVariantIds.has(vid) &&
+                (v.available !== false ||
+                  v.onlineEnabled !== false ||
+                  v.outOfStock !== true ||
+                  v.stockState !== 'out_of_stock')
+              ) {
                 changed = true;
-                return { ...v, available: false, outOfStock: true, stock: 0 };
+                return {
+                  ...v,
+                  available: false,
+                  onlineEnabled: false,
+                  outOfStock: true,
+                  stock: 0,
+                  stockState: 'out_of_stock',
+                };
               }
               return v;
             });
 
             if (changed) {
-              const anyAvailable = nextVariants.some(
-                (v) => v.available !== false && v.outOfStock !== true
+              const parentOnlineEnabled = parseExplicitBoolean(data.onlineEnabled);
+              const anyOnlineEnabled =
+                parentOnlineEnabled === true &&
+                nextVariants.some((v) => {
+                  const vActive = v.isActive !== false;
+                  const vOnline =
+                    v.onlineEnabled !== undefined
+                      ? parseExplicitBoolean(v.onlineEnabled) === true
+                      : parentOnlineEnabled === true && v.available !== false;
+                  return vActive && vOnline;
+                });
+              const anyAvailable =
+                anyOnlineEnabled &&
+                nextVariants.some((v) => {
+                  const vActive = v.isActive !== false;
+                  const vOnline =
+                    v.onlineEnabled !== undefined
+                      ? parseExplicitBoolean(v.onlineEnabled) === true
+                      : parentOnlineEnabled === true && v.available !== false;
+                  const vNotOutOfStock = v.outOfStock !== true;
+                  const vHasStock =
+                    v.hasStockCount !== true ||
+                    (typeof v.stock === 'number' && Number.isFinite(v.stock) && v.stock > 0);
+                  return vActive && vOnline && vNotOutOfStock && vHasStock;
+                });
+              const anyTrackedPositive = nextVariants.some(
+                (v) =>
+                  v.hasStockCount === true &&
+                  typeof v.stock === 'number' &&
+                  Number.isFinite(v.stock) &&
+                  v.stock > 0
               );
+              const anyTrackedStock = nextVariants.some(
+                (v) =>
+                  v.hasStockCount === true &&
+                  typeof v.stock === 'number' &&
+                  Number.isFinite(v.stock)
+              );
+              const remainingTrackedStock = anyTrackedStock
+                ? nextVariants
+                    .filter(
+                      (v) =>
+                        v.hasStockCount === true &&
+                        typeof v.stock === 'number' &&
+                        Number.isFinite(v.stock)
+                    )
+                    .reduce((sum, v) => sum + Number(v.stock), 0)
+                : 0;
               await docSnap.ref.set(
                 {
                   variants: nextVariants,
-                  isActive: anyAvailable ? data.isActive !== false : false,
+                  isActive: anyOnlineEnabled ? data.isActive !== false : false,
+                  onlineEnabled: anyOnlineEnabled
+                    ? true
+                    : parentOnlineEnabled === null
+                      ? null
+                      : false,
                   isAvailable: anyAvailable,
                   outOfStock: !anyAvailable,
-                  ...(anyAvailable ? {} : { stock: 0 }),
+                  stockState: anyAvailable
+                    ? anyTrackedPositive
+                      ? 'in_stock'
+                      : 'unknown'
+                    : 'out_of_stock',
+                  ...(anyAvailable
+                    ? {}
+                    : anyOnlineEnabled && anyTrackedStock
+                      ? { stock: remainingTrackedStock }
+                      : { stock: 0 }),
                   lastSyncedAt: FieldValue.serverTimestamp(),
                   updatedAt: FieldValue.serverTimestamp(),
                 },
                 { merge: true }
               );
-              counts.deactivated += anyAvailable ? 0 : 1;
+              counts.deactivated += anyOnlineEnabled ? 0 : 1;
             }
           } else if (
             ewityProductId &&
@@ -2130,9 +2307,11 @@ export async function runIncrementalVariantLookup(
             await docSnap.ref.set(
               {
                 isActive: false,
+                onlineEnabled: false,
                 isAvailable: false,
                 outOfStock: true,
                 stock: 0,
+                stockState: 'out_of_stock',
                 lastSyncedAt: FieldValue.serverTimestamp(),
                 updatedAt: FieldValue.serverTimestamp(),
               },

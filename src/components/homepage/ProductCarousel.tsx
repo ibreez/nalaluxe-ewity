@@ -4,7 +4,7 @@ import { Link } from 'react-router-dom';
 import { ChevronLeft, ChevronRight, ArrowRight } from 'lucide-react';
 
 import { Product } from '../../types';
-import { getProductImageUrl } from '../../utils/productUtils';
+import { getProductImageUrl, isProductPurchasable } from '../../utils/productUtils';
 import {
   FALLBACK_DEFAULT_PRODUCT_IMAGE,
   useStorefrontSettings,
@@ -152,13 +152,19 @@ export default function ProductCarousel({ items }: ProductCarouselProps) {
                         </>
                       );
                     })()}
-                    {item.product.salePrice && (
+                    {!isProductPurchasable(item.product) ? (
+                      <div className="absolute top-3 left-3 sm:top-5 sm:left-5">
+                        <span className="text-[7px] sm:text-[8px] font-montserrat font-semibold uppercase tracking-[0.25em] text-red-700 border border-red-200/70 px-2 py-0.5 rounded-full bg-white/90 backdrop-blur-lg shadow-sm">
+                          Out of Stock
+                        </span>
+                      </div>
+                    ) : item.product.salePrice ? (
                       <div className="absolute top-3 left-3 sm:top-5 sm:left-5">
                         <span className="text-[7px] sm:text-[8px] font-montserrat font-medium uppercase tracking-[0.3em] text-black border border-white/30 px-2 py-0.5 rounded-full bg-white/60 backdrop-blur-lg shadow-sm">
                           Sale
                         </span>
                       </div>
-                    )}
+                    ) : null}
                   </div>
                   <div className="space-y-1 sm:space-y-2 px-1">
                     <h3 className="text-base sm:text-lg font-montserrat font-normal tracking-tight text-slate-900 group-hover/card:text-black transition-colors line-clamp-1">

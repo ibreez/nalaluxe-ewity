@@ -7,10 +7,16 @@ import { db } from '../../firebase';
 import { handleFirestoreError, OperationType } from '../../utils/firestoreUtils';
 import { authFetch } from '../../utils/apiClient';
 import { Category, Product } from '../../types';
-import { getProductImageUrl } from '../../utils/productUtils';
+import { evaluateProductAvailability, getProductImageUrl } from '../../utils/productUtils';
 import Pagination from '../../components/admin/Pagination';
 
-type StockFilter = 'all' | 'in_stock' | 'low_stock' | 'out_of_stock';
+type StockFilter =
+  | 'all'
+  | 'in_stock'
+  | 'low_stock'
+  | 'out_of_stock'
+  | 'online_disabled'
+  | 'eligibility_unknown';
 type SourceFilter = 'all' | 'ewity' | 'manual';
 type ProductSort = 'name_asc' | 'name_desc' | 'price_desc' | 'price_asc' | 'stock_asc' | 'stock_desc';
 
@@ -233,13 +239,50 @@ export default function AdminProducts() {
     }
   };
 
-  const isEwityBooleanAvailable = (p: Product) =>
-    p.syncSource === 'ewity' &&
-    p.isActive !== false &&
-    p.hasStockCount !== true &&
-    p.stock <= 0 &&
-    p.isAvailable !== false &&
-    p.outOfStock === false;
+  const getProductStatusMeta = (p: Product) => {
+    const evalResult = evaluateProductAvailability(p, 1);
+    const hasTrackedNumeric = evalResult.tracksNumericStock && evalResult.numericStock !== null;
+    const isLowStock =
+      evalResult.status === 'available' &&
+      hasTrackedNumeric &&
+      evalResult.numericStock! > 0 &&
+      evalResult.numericStock! < 10;
+    const isInStock =
+      evalResult.status === 'available' &&
+      (!evalResult.tracksNumericStock || (hasTrackedNumeric && evalResult.numericStock! >= 10));
+
+    let label = 'In stock';
+    let toneClass = 'text-emerald-700';
+
+    if (evalResult.status === 'inactive') {
+      label = 'Inactive';
+      toneClass = 'text-zinc-500';
+    } else if (evalResult.status === 'online_disabled') {
+      label = 'Online disabled';
+      toneClass = 'text-slate-600';
+    } else if (evalResult.status === 'eligibility_unknown') {
+      label = 'Eligibility unknown';
+      toneClass = 'text-amber-700';
+    } else if (evalResult.status === 'out_of_stock') {
+      label = 'Out of stock';
+      toneClass = 'text-red-700';
+    } else if (!evalResult.tracksNumericStock && evalResult.stockState === 'unknown') {
+      label = 'Available';
+      toneClass = 'text-emerald-700';
+    } else if (isLowStock) {
+      label = 'Low stock';
+      toneClass = 'text-amber-700';
+    }
+
+    return {
+      evalResult,
+      hasTrackedNumeric,
+      isLowStock,
+      isInStock,
+      label,
+      toneClass,
+    };
+  };
 
   const filteredProducts = products
     .filter((p) => {
@@ -249,9 +292,12 @@ export default function AdminProducts() {
         return false;
       }
       if (categoryFilter !== 'all' && p.category !== categoryFilter) return false;
-      if (stockFilter === 'in_stock' && p.stock < 10 && !isEwityBooleanAvailable(p)) return false;
-      if (stockFilter === 'low_stock' && (p.stock <= 0 || p.stock >= 10)) return false;
-      if (stockFilter === 'out_of_stock' && (p.stock > 0 || isEwityBooleanAvailable(p))) return false;
+      const meta = getProductStatusMeta(p);
+      if (stockFilter === 'in_stock' && !meta.isInStock) return false;
+      if (stockFilter === 'low_stock' && !meta.isLowStock) return false;
+      if (stockFilter === 'out_of_stock' && meta.evalResult.status !== 'out_of_stock') return false;
+      if (stockFilter === 'online_disabled' && meta.evalResult.status !== 'online_disabled') return false;
+      if (stockFilter === 'eligibility_unknown' && meta.evalResult.status !== 'eligibility_unknown') return false;
       if (sourceFilter === 'ewity' && p.syncSource !== 'ewity') return false;
       if (sourceFilter === 'manual' && p.syncSource === 'ewity') return false;
       return true;
@@ -273,8 +319,8 @@ export default function AdminProducts() {
 
   const summary = {
     total: products.length,
-    lowStock: products.filter((p) => p.stock > 0 && p.stock < 10).length,
-    outOfStock: products.filter((p) => (p.stock <= 0 && !isEwityBooleanAvailable(p)) || p.outOfStock === true).length,
+    lowStock: products.filter((p) => getProductStatusMeta(p).isLowStock).length,
+    outOfStock: products.filter((p) => getProductStatusMeta(p).evalResult.status === 'out_of_stock').length,
     ewitySynced: products.filter((p) => p.syncSource === 'ewity').length,
   };
 
@@ -379,10 +425,12 @@ export default function AdminProducts() {
               onChange={(e) => setStockFilter(e.target.value as StockFilter)}
               className="px-3 py-2.5 bg-white border border-zinc-200 rounded-xl text-xs font-semibold text-zinc-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-900/15"
             >
-              <option value="all">All Stock</option>
-              <option value="in_stock">In Stock (10+)</option>
+              <option value="all">All Statuses</option>
+              <option value="in_stock">In Stock (10+ / Available)</option>
               <option value="low_stock">Low Stock (1–9)</option>
               <option value="out_of_stock">Out of Stock</option>
+              <option value="online_disabled">Online Disabled</option>
+              <option value="eligibility_unknown">Eligibility Unknown</option>
             </select>
 
             <select
@@ -481,59 +529,60 @@ export default function AdminProducts() {
                       MVR {Number(product.price || 0).toLocaleString(undefined, { minimumFractionDigits: 2 })}
                     </td>
                     <td className="px-4 py-4">
-                      {product.syncSource === 'ewity' &&
-                      product.hasStockCount !== true &&
-                      product.stock <= 0 ? (
-                        <span
-                          className="text-xs font-medium text-zinc-500"
-                          title="Ewity online catalogue API provides availability status rather than numeric stock count."
-                        >
-                          Managed by Ewity
-                        </span>
-                      ) : (
-                        <div className="flex items-center gap-2">
-                          <div className="relative">
-                            <input
-                              type="number"
-                              min={0}
-                              aria-label={`Stock quantity for ${product.name}`}
-                              value={product.stock}
-                              disabled={
-                                updatingStock === product.id ||
-                                (product.variants && product.variants.length > 0)
-                              }
-                              onChange={(e) => handleStockUpdate(product.id, Number(e.target.value))}
-                              className="w-20 px-3 py-1.5 bg-zinc-50 border border-zinc-200 rounded-xl text-sm font-semibold text-zinc-900 tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-900/15 disabled:opacity-50"
-                            />
-                            {updatingStock === product.id && (
-                              <div className="absolute inset-0 flex items-center justify-center bg-white/60 rounded-xl">
-                                <div className="w-4 h-4 border-2 border-zinc-300 border-b-zinc-900 rounded-full animate-spin" />
-                              </div>
+                      {(() => {
+                        const statusMeta = getProductStatusMeta(product);
+                        if (!statusMeta.evalResult.tracksNumericStock) {
+                          return (
+                            <span
+                              className="text-xs font-medium text-zinc-500"
+                              title="Ewity did not supply a numeric stock count for this product."
+                            >
+                              Managed by Ewity
+                            </span>
+                          );
+                        }
+                        return (
+                          <div className="flex items-center gap-2">
+                            <div className="relative">
+                              <input
+                                type="number"
+                                min={product.syncSource === 'ewity' ? undefined : 0}
+                                aria-label={`Stock quantity for ${product.name}`}
+                                value={product.stock}
+                                disabled={
+                                  updatingStock === product.id ||
+                                  (product.variants && product.variants.length > 0)
+                                }
+                                onChange={(e) => handleStockUpdate(product.id, Number(e.target.value))}
+                                className="w-20 px-3 py-1.5 bg-zinc-50 border border-zinc-200 rounded-xl text-sm font-semibold text-zinc-900 tabular-nums focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-900/15 disabled:opacity-50"
+                              />
+                              {updatingStock === product.id && (
+                                <div className="absolute inset-0 flex items-center justify-center bg-white/60 rounded-xl">
+                                  <div className="w-4 h-4 border-2 border-zinc-300 border-b-zinc-900 rounded-full animate-spin" />
+                                </div>
+                              )}
+                            </div>
+                            {product.variants && product.variants.length > 0 && (
+                              <span className="text-[11px] text-zinc-400">
+                                {product.variants.length === 1 ? 'Ewity' : `${product.variants.length} vars`}
+                              </span>
                             )}
                           </div>
-                          {product.variants && product.variants.length > 0 && (
-                            <span className="text-[11px] text-zinc-400">
-                              {product.variants.length === 1 ? 'Ewity' : `${product.variants.length} vars`}
-                            </span>
-                          )}
-                        </div>
-                      )}
+                        );
+                      })()}
                     </td>
                     <td className="px-4 py-4 text-xs font-semibold whitespace-nowrap">
-                      {product.isActive === false ? (
-                        <span className="text-zinc-500">Inactive</span>
-                      ) : product.syncSource === 'ewity' &&
-                        product.stock <= 0 &&
-                        product.isAvailable !== false &&
-                        product.outOfStock === false ? (
-                        <span className="text-emerald-700">Available</span>
-                      ) : product.stock <= 0 || product.outOfStock === true ? (
-                        <span className="text-red-700">Out of stock</span>
-                      ) : product.stock < 10 ? (
-                        <span className="text-amber-700">Low stock</span>
-                      ) : (
-                        <span className="text-emerald-700">In stock</span>
-                      )}
+                      {(() => {
+                        const statusMeta = getProductStatusMeta(product);
+                        return (
+                          <span
+                            className={statusMeta.toneClass}
+                            title={statusMeta.evalResult.reason || undefined}
+                          >
+                            {statusMeta.label}
+                          </span>
+                        );
+                      })()}
                     </td>
                     <td className="px-6 py-4 text-right">
                       <div className="flex justify-end gap-2">

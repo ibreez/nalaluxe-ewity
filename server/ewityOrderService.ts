@@ -24,6 +24,11 @@ import {
 } from './payments/paymentService.js';
 import { claimOrGetUniqueConstraint } from './db/uniqueConstraints.js';
 import { escapeHtml, stripHeaderNewlines } from './validation.js';
+import {
+  evaluateProductAvailability,
+  evaluateVariantAvailability,
+  parseExplicitBoolean,
+} from '../shared/productAvailability.js';
 
 export type WebsiteOrderStatus = 'Processing' | 'Shipped' | 'Delivered' | 'Cancelled';
 
@@ -418,6 +423,7 @@ export async function validateCartAuthoritative(
   const errors: string[] = [];
   const ewityLines: EwityOrderLineInput[] = [];
   const ewityLineIndexByVariant = new Map<string, number>();
+  const localRejectedIndices = new Set<number>();
 
   let subtotal = 0;
   let allMappedToEwity = true;
@@ -446,9 +452,12 @@ export async function validateCartAuthoritative(
     const baseSale =
       typeof pData.salePrice === 'number' && pData.salePrice > 0 ? pData.salePrice : null;
     let currentPrice = baseSale ?? (Number(pData.price) || 0);
-    let available = pData.isActive !== false && pData.isAvailable !== false;
+    const productEval = evaluateProductAvailability(pData, item.quantity);
+    let available = productEval.purchasable;
     let variantId: string | null = null;
-    let lineError: string | null = null;
+    let lineError: string | null = productEval.reason
+      ? `${productName}: ${productEval.reason}`
+      : null;
 
     const rawVariants = Array.isArray(pData.variants)
       ? (pData.variants as Array<Record<string, unknown>>)
@@ -471,33 +480,16 @@ export async function validateCartAuthoritative(
         if (typeof matched.price === 'number' && matched.price > 0) {
           currentPrice = matched.price;
         }
-        const vStock = Number(matched.stock) || 0;
-        const tracksNumericStock =
-          pData.syncSource !== 'ewity' || matched.hasStockCount === true;
-        if (
-          matched.available === false ||
-          matched.outOfStock === true ||
-          (tracksNumericStock && vStock < item.quantity)
-        ) {
-          available = false;
-          lineError = tracksNumericStock
-            ? `Insufficient stock for ${productName} (${vStock} available).`
-            : `${productName} is currently out of stock.`;
-        }
+        const varEval = evaluateVariantAvailability(pData, matched, item.quantity);
+        available = varEval.purchasable;
+        lineError = varEval.reason ? `${productName}: ${varEval.reason}` : null;
       }
-    } else {
-      const stock = Number(pData.stock) || 0;
-      const tracksNumericStock =
-        pData.syncSource !== 'ewity' || pData.hasStockCount === true;
-      if (pData.outOfStock === true || (tracksNumericStock && stock < item.quantity)) {
-        available = false;
-        lineError = tracksNumericStock
-          ? `Insufficient stock for ${productName} (${stock} available).`
-          : `${productName} is currently out of stock.`;
-      }
-      if (rawVariants.length === 1) {
-        variantId = toStringOrNull(rawVariants[0].ewityVariantId);
-      }
+    } else if (rawVariants.length === 1) {
+      variantId = toStringOrNull(rawVariants[0].ewityVariantId);
+    }
+
+    if (!available) {
+      localRejectedIndices.add(lines.length);
     }
 
     if (!variantId) {
@@ -584,18 +576,44 @@ export async function validateCartAuthoritative(
               );
             }
           }
+          const hasRetAvailableField =
+            'available' in retLine && retLine.available !== undefined && retLine.available !== null;
+          const retAvailable = hasRetAvailableField
+            ? parseExplicitBoolean(retLine.available)
+            : null;
+          const hasRetOutOfStockField =
+            'out_of_stock' in retLine &&
+            retLine.out_of_stock !== undefined &&
+            retLine.out_of_stock !== null;
+          const retOutOfStock = hasRetOutOfStockField
+            ? parseExplicitBoolean(retLine.out_of_stock)
+            : null;
+          const unrecognizedFlag =
+            (hasRetAvailableField && retAvailable === null) ||
+            (hasRetOutOfStockField && retOutOfStock === null);
+          const wasLocallyRejected = localRejectedIndices.has(lineIdx);
+
           if (retErr) {
             target.available = false;
             target.error = retErr;
             ewityErrors.push(`${target.name}: ${retErr}`);
-          } else if (retLine.available === false || retLine.out_of_stock === true) {
+          } else if (retAvailable === false || retOutOfStock === true || unrecognizedFlag) {
             target.available = false;
             target.error = `${target.name} is currently out of stock.`;
             ewityErrors.push(target.error);
-          } else {
+          } else if (wasLocallyRejected) {
+            // Never let an Ewity /validate line without an explicit error clear a local
+            // eligibility/out-of-stock/stock rejection.
+            target.available = false;
+            const preservedError = target.error || `${target.name} is currently unavailable.`;
+            target.error = preservedError;
+            ewityErrors.push(preservedError);
+          } else if (retAvailable === true) {
             target.available = true;
             target.error = null;
           }
+          // When Ewity omits both `available` and `out_of_stock` without an error,
+          // preserve the prior local evaluation rather than blindly forcing available = true.
           ewitySubtotal += target.currentPrice * target.quantity;
         } else if (retErr) {
           ewityErrors.push(retErr);

@@ -22,6 +22,10 @@ import {
   isValidId,
   isValidMaldivesPhone,
 } from './validation.js';
+import {
+  evaluateProductAvailability,
+  evaluateVariantAvailability,
+} from '../shared/productAvailability.js';
 
 export interface CheckoutItemInput {
   productId: string;
@@ -309,9 +313,15 @@ export async function createServerOrder(
     for (const item of input.items) {
       const entry = productMap.get(item.productId)!;
       const pData = entry.data;
+      const productName = String(pData.name || 'Product');
+      const productEval = evaluateProductAvailability(pData, item.quantity);
 
-      if (pData.isActive === false || pData.isAvailable === false || pData.outOfStock === true) {
-        throw new Error(`${String(pData.name || 'Product')} is currently unavailable.`);
+      if (
+        productEval.status === 'inactive' ||
+        productEval.status === 'online_disabled' ||
+        productEval.status === 'eligibility_unknown'
+      ) {
+        throw new Error(`${productName}: ${productEval.reason || 'currently unavailable.'}`);
       }
 
       const baseSalePrice =
@@ -341,7 +351,7 @@ export async function createServerOrder(
         });
 
         if (vIndex === -1) {
-          throw new Error(`Selected variant not found for ${String(pData.name || 'product')}.`);
+          throw new Error(`Selected variant not found for ${productName}.`);
         }
 
         const matchedVariant = rawVariants[vIndex];
@@ -353,18 +363,9 @@ export async function createServerOrder(
           matchedSku = matchedVariant.sku.trim();
         }
 
-        const currentVariantStock = Number(matchedVariant.stock) || 0;
-        const tracksNumericStock =
-          pData.syncSource !== 'ewity' || matchedVariant.hasStockCount === true;
-        if (matchedVariant.available === false || matchedVariant.outOfStock === true) {
-          throw new Error(
-            `${String(pData.name || 'Product')} is currently out of stock.`
-          );
-        }
-        if (tracksNumericStock && currentVariantStock < item.quantity) {
-          throw new Error(
-            `Insufficient stock for ${String(pData.name || 'product')}.`
-          );
+        const varEval = evaluateVariantAvailability(pData, matchedVariant, item.quantity);
+        if (!varEval.purchasable) {
+          throw new Error(`${productName}: ${varEval.reason || 'currently out of stock.'}`);
         }
 
         if (
@@ -374,8 +375,14 @@ export async function createServerOrder(
           unitPrice = matchedVariant.price;
         }
 
-        if (tracksNumericStock) {
-          matchedVariant.stock = currentVariantStock - item.quantity;
+        if (varEval.tracksNumericStock && varEval.numericStock !== null) {
+          const nextVariantStock = varEval.numericStock - item.quantity;
+          matchedVariant.stock = nextVariantStock;
+          if (nextVariantStock <= 0) {
+            matchedVariant.outOfStock = true;
+            matchedVariant.stockState = 'out_of_stock';
+            matchedVariant.available = false;
+          }
           pData.variants = rawVariants;
           pData.stock = rawVariants.reduce(
             (sum, v) => sum + (Number(v.stock) || 0),
@@ -384,16 +391,11 @@ export async function createServerOrder(
           pData.__stockModified = true;
         }
       } else {
-        const currentStock = Number(pData.stock) || 0;
-        const tracksNumericStock =
-          pData.syncSource !== 'ewity' || pData.hasStockCount === true;
-        if (tracksNumericStock && currentStock < item.quantity) {
-          throw new Error(
-            `Insufficient stock for ${String(pData.name || 'product')}.`
-          );
+        if (!productEval.purchasable) {
+          throw new Error(`${productName}: ${productEval.reason || 'currently out of stock.'}`);
         }
-        if (tracksNumericStock) {
-          pData.stock = currentStock - item.quantity;
+        if (productEval.tracksNumericStock && productEval.numericStock !== null) {
+          pData.stock = productEval.numericStock - item.quantity;
           pData.__stockModified = true;
         }
         if (rawVariants && rawVariants.length === 1) {
@@ -474,9 +476,13 @@ export async function createServerOrder(
 
     for (const entry of productMap.values()) {
       if (!entry.data.__stockModified) continue;
+      const postEval = evaluateProductAvailability(entry.data, 1);
       tx.update(entry.ref, {
         stock: Number(entry.data.stock) || 0,
         variants: entry.data.variants || null,
+        outOfStock: postEval.stockState === 'out_of_stock',
+        stockState: postEval.stockState,
+        isAvailable: postEval.purchasable,
         updatedAt: FieldValue.serverTimestamp(),
       });
     }

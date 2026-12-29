@@ -7,6 +7,7 @@ import ProductCarousel from '../components/homepage/ProductCarousel';
 import BentoGrid from '../components/homepage/BentoGrid';
 import OnSaleSection from '../components/homepage/OnSaleSection';
 import SocialFeed from '../components/homepage/SocialFeed';
+import { isProductVisibleOnStorefront } from '../utils/productUtils';
 
 enum OperationType {
   CREATE = 'create',
@@ -103,7 +104,8 @@ export default function HomePage() {
           const productSnaps = await Promise.all(productPromises) as any[];
           products = productSnaps
             .filter(snap => snap.exists())
-            .map(snap => ({ id: snap.id, ...snap.data() }));
+            .map(snap => ({ id: snap.id, ...snap.data() }))
+            .filter(product => isProductVisibleOnStorefront(product));
         }
 
         // Merge product data into carousel items
@@ -119,16 +121,18 @@ export default function HomePage() {
         }).filter(item => item.product);
 
         // Merge product data into social feed items
-        const socialFeed = socialItems.map(item => {
-          if (item.linkType === 'product') {
-            const product = products.find(p => p.id === item.productId);
-            return { ...item, product };
-          }
-          if (item.linkType === 'category') {
-            return { ...item, categoryName: categoriesMap[item.categoryId] || item.categoryId };
-          }
-          return item;
-        });
+        const socialFeed = socialItems
+          .map(item => {
+            if (item.linkType === 'product' || !item.linkType) {
+              const product = products.find(p => p.id === item.productId);
+              return product ? { ...item, product } : null;
+            }
+            if (item.linkType === 'category') {
+              return { ...item, categoryName: categoriesMap[item.categoryId] || item.categoryId };
+            }
+            return item;
+          })
+          .filter(Boolean);
 
         setData({ hero, carousel, onSale, bento, socialFeed });
       } catch (error) {
