@@ -392,6 +392,15 @@ export interface EwityCatalogueResponseShape {
     string,
     number | 'present' | { present: true; hasRelNext: boolean; hasRelLast: boolean }
   >;
+  imageFieldSummary?: {
+    sampledProducts: number;
+    productsWithAnyImageField: number;
+    productFieldPresence: Record<string, number>;
+    sampledVariants: number;
+    variantsWithAnyImageField: number;
+    variantFieldPresence: Record<string, number>;
+    imageObjectKeys: string[];
+  };
 }
 
 const PAGINATION_CONTAINER_KEYS = [
@@ -570,6 +579,81 @@ export function inspectEwityCatalogueResponseShape(
     }
   }
 
+  // Strictly sanitized image field-key presence summary (field names & counts only — never URLs)
+  const IMAGE_FIELD_NAMES = [
+    'thumbnail',
+    'thumbnail_url',
+    'image',
+    'image_url',
+    'images',
+    'main_image',
+    'primary_image',
+    'featured_image',
+    'photo',
+    'photos',
+    'picture',
+    'gallery',
+    'media',
+  ] as const;
+  const flattenedForImages = flattenEwityCatalogueItems(payload);
+  const productFieldPresence: Record<string, number> = {};
+  const variantFieldPresence: Record<string, number> = {};
+  const imageObjectKeysSet = new Set<string>();
+  let productsWithAnyImageField = 0;
+  let sampledVariants = 0;
+  let variantsWithAnyImageField = 0;
+
+  const inspectImageEntryKeys = (val: unknown) => {
+    const items = Array.isArray(val) ? val : [val];
+    for (const entry of items) {
+      if (isPlainRecord(entry)) {
+        for (const k of Object.keys(entry).slice(0, 20)) {
+          imageObjectKeysSet.add(k);
+        }
+      }
+    }
+  };
+
+  for (const prod of flattenedForImages.slice(0, 250)) {
+    let prodHasAny = false;
+    for (const key of IMAGE_FIELD_NAMES) {
+      if (!(key in prod) || prod[key] === undefined || prod[key] === null) continue;
+      const val = prod[key];
+      const hasContent = Array.isArray(val)
+        ? val.length > 0
+        : typeof val === 'string'
+          ? val.trim().length > 0
+          : isPlainRecord(val);
+      if (!hasContent) continue;
+      prodHasAny = true;
+      productFieldPresence[key] = (productFieldPresence[key] || 0) + 1;
+      inspectImageEntryKeys(val);
+    }
+    if (prodHasAny) productsWithAnyImageField += 1;
+
+    if (Array.isArray(prod.variants)) {
+      for (const rawVar of prod.variants) {
+        if (!isPlainRecord(rawVar)) continue;
+        sampledVariants += 1;
+        let varHasAny = false;
+        for (const key of IMAGE_FIELD_NAMES) {
+          if (!(key in rawVar) || rawVar[key] === undefined || rawVar[key] === null) continue;
+          const val = rawVar[key];
+          const hasContent = Array.isArray(val)
+            ? val.length > 0
+            : typeof val === 'string'
+              ? val.trim().length > 0
+              : isPlainRecord(val);
+          if (!hasContent) continue;
+          varHasAny = true;
+          variantFieldPresence[key] = (variantFieldPresence[key] || 0) + 1;
+          inspectImageEntryKeys(val);
+        }
+        if (varHasAny) variantsWithAnyImageField += 1;
+      }
+    }
+  }
+
   return {
     topLevelKeys,
     dataType,
@@ -581,6 +665,15 @@ export function inspectEwityCatalogueResponseShape(
     paginationCandidates,
     topLevelScalarPagination,
     paginationHeaders,
+    imageFieldSummary: {
+      sampledProducts: Math.min(flattenedForImages.length, 250),
+      productsWithAnyImageField,
+      productFieldPresence,
+      sampledVariants,
+      variantsWithAnyImageField,
+      variantFieldPresence,
+      imageObjectKeys: Array.from(imageObjectKeysSet).sort().slice(0, 25),
+    },
   };
 }
 

@@ -5,6 +5,10 @@ import { ChevronLeft, ChevronRight, ArrowRight } from 'lucide-react';
 
 import { Product } from '../../types';
 import { getProductImageUrl } from '../../utils/productUtils';
+import {
+  FALLBACK_DEFAULT_PRODUCT_IMAGE,
+  useStorefrontSettings,
+} from '../../context/StorefrontSettingsContext';
 
 interface CarouselItem {
   id: string;
@@ -19,6 +23,16 @@ export default function ProductCarousel({ items }: ProductCarouselProps) {
   const [isHovered, setIsHovered] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
   const [scrollProgress, setScrollProgress] = useState(0);
+  const { defaultProductImageUrl } = useStorefrontSettings();
+  const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
+  const safeDefaultImage =
+    defaultProductImageUrl && !failedImages[defaultProductImageUrl]
+      ? defaultProductImageUrl
+      : FALLBACK_DEFAULT_PRODUCT_IMAGE;
+  const markFailed = (url: string) => {
+    if (!url || url === FALLBACK_DEFAULT_PRODUCT_IMAGE) return;
+    setFailedImages((prev) => (prev[url] ? prev : { ...prev, [url]: true }));
+  };
 
   if (items.length === 0) return null;
 
@@ -102,24 +116,42 @@ export default function ProductCarousel({ items }: ProductCarouselProps) {
               >
                 <Link to={`/product/${item.product.id}`} className="block group/card">
                   <div className="relative aspect-[4/5] max-h-[550px] overflow-hidden rounded-2xl bg-slate-50 mb-4 sm:mb-6 shadow-sm group-hover/card:shadow-md transition-shadow duration-500">
-                    {getProductImageUrl(item.product) ? (
-                      <motion.img 
-                        src={getProductImageUrl(item.product)} 
-                        alt={item.product.name}
-                        className={`w-full h-full object-cover transition-all duration-700 ${getProductImageUrl(item.product, 1) ? 'group-hover/card:opacity-0 group-hover/card:scale-110' : 'group-hover/card:scale-105'}`}
-                        referrerPolicy="no-referrer"
-                        loading="lazy"
-                      />
-                    ) : null}
-                    {getProductImageUrl(item.product, 1) ? (
-                      <img 
-                        src={getProductImageUrl(item.product, 1)} 
-                        alt={item.product.name}
-                        className="absolute inset-0 w-full h-full object-cover opacity-0 group-hover/card:opacity-100 transition-all duration-700 scale-110 group-hover/card:scale-100"
-                        referrerPolicy="no-referrer"
-                        loading="lazy"
-                      />
-                    ) : null}
+                    {(() => {
+                      const primaryCandidate = getProductImageUrl(item.product);
+                      const secondaryCandidate = getProductImageUrl(item.product, 1);
+                      const primaryUrl =
+                        primaryCandidate && !failedImages[primaryCandidate]
+                          ? primaryCandidate
+                          : safeDefaultImage;
+                      const secondaryUrl =
+                        secondaryCandidate &&
+                        secondaryCandidate !== primaryUrl &&
+                        !failedImages[secondaryCandidate]
+                          ? secondaryCandidate
+                          : '';
+                      return (
+                        <>
+                          <motion.img
+                            src={primaryUrl}
+                            alt={item.product.name}
+                            className={`w-full h-full object-cover transition-all duration-700 ${secondaryUrl ? 'group-hover/card:opacity-0 group-hover/card:scale-110' : 'group-hover/card:scale-105'}`}
+                            referrerPolicy="no-referrer"
+                            loading="lazy"
+                            onError={() => markFailed(primaryUrl)}
+                          />
+                          {secondaryUrl ? (
+                            <img
+                              src={secondaryUrl}
+                              alt={item.product.name}
+                              className="absolute inset-0 w-full h-full object-cover opacity-0 group-hover/card:opacity-100 transition-all duration-700 scale-110 group-hover/card:scale-100"
+                              referrerPolicy="no-referrer"
+                              loading="lazy"
+                              onError={() => markFailed(secondaryUrl)}
+                            />
+                          ) : null}
+                        </>
+                      );
+                    })()}
                     {item.product.salePrice && (
                       <div className="absolute top-3 left-3 sm:top-5 sm:left-5">
                         <span className="text-[7px] sm:text-[8px] font-montserrat font-medium uppercase tracking-[0.3em] text-black border border-white/30 px-2 py-0.5 rounded-full bg-white/60 backdrop-blur-lg shadow-sm">

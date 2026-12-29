@@ -1,10 +1,14 @@
-import React, { useRef } from 'react';
+import React, { useRef, useState } from 'react';
 import { motion, useScroll, useTransform } from 'motion/react';
 import { Link } from 'react-router-dom';
 import { ArrowRight, ShoppingBag } from 'lucide-react';
 
 import { Product } from '../../types';
 import { getProductImageUrl } from '../../utils/productUtils';
+import {
+  FALLBACK_DEFAULT_PRODUCT_IMAGE,
+  useStorefrontSettings,
+} from '../../context/StorefrontSettingsContext';
 
 interface FocusGridProps {
   featuredProduct: Product;
@@ -13,6 +17,16 @@ interface FocusGridProps {
 
 export default function FocusGrid({ featuredProduct, secondaryProducts }: FocusGridProps) {
   const containerRef = useRef<HTMLDivElement>(null);
+  const { defaultProductImageUrl } = useStorefrontSettings();
+  const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
+  const safeDefaultImage =
+    defaultProductImageUrl && !failedImages[defaultProductImageUrl]
+      ? defaultProductImageUrl
+      : FALLBACK_DEFAULT_PRODUCT_IMAGE;
+  const markFailed = (url: string) => {
+    if (!url || url === FALLBACK_DEFAULT_PRODUCT_IMAGE) return;
+    setFailedImages((prev) => (prev[url] ? prev : { ...prev, [url]: true }));
+  };
   const { scrollYProgress } = useScroll({
     target: containerRef,
     offset: ["start start", "end start"]
@@ -20,20 +34,22 @@ export default function FocusGrid({ featuredProduct, secondaryProducts }: FocusG
 
   const y = useTransform(scrollYProgress, [0, 1], ["0%", "20%"]);
   const opacity = useTransform(scrollYProgress, [0, 0.5], [1, 0]);
+  const featuredPrimary = getProductImageUrl(featuredProduct);
+  const resolvedFeaturedUrl =
+    featuredPrimary && !failedImages[featuredPrimary] ? featuredPrimary : safeDefaultImage;
 
   return (
     <section ref={containerRef} className="relative bg-white overflow-hidden">
       {/* Main Featured Product - 65% Screen Height */}
       <div className="relative h-[65vh] sm:h-[75vh] w-full overflow-hidden group">
         <motion.div style={{ y }} className="absolute inset-0 bg-neutral-900">
-          {getProductImageUrl(featuredProduct) ? (
-            <img 
-              src={getProductImageUrl(featuredProduct)} 
-              alt={featuredProduct.name}
-              className="w-full h-full object-cover transition-transform duration-[2000ms] group-hover:scale-105"
-              referrerPolicy="no-referrer"
-            />
-          ) : null}
+          <img
+            src={resolvedFeaturedUrl}
+            alt={featuredProduct.name}
+            className="w-full h-full object-cover transition-transform duration-[2000ms] group-hover:scale-105"
+            referrerPolicy="no-referrer"
+            onError={() => markFailed(resolvedFeaturedUrl)}
+          />
         </motion.div>
         
         {/* Overlay Gradient */}
@@ -112,14 +128,21 @@ export default function FocusGrid({ featuredProduct, secondaryProducts }: FocusG
             >
               <Link to={`/product/${product.id}`}>
                 <div className="relative aspect-[3/4] overflow-hidden rounded-2xl bg-[#f9f9f9] mb-4">
-                  {getProductImageUrl(product) ? (
-                    <img 
-                      src={getProductImageUrl(product)} 
-                      alt={product.name}
-                      className="w-full h-full object-cover transition-transform duration-[1500ms] group-hover:scale-105"
-                      referrerPolicy="no-referrer"
-                    />
-                  ) : null}
+                  {(() => {
+                    const secPrimary = getProductImageUrl(product);
+                    const resolvedSec =
+                      secPrimary && !failedImages[secPrimary] ? secPrimary : safeDefaultImage;
+                    return (
+                      <img
+                        src={resolvedSec}
+                        alt={product.name}
+                        className="w-full h-full object-cover transition-transform duration-[1500ms] group-hover:scale-105"
+                        referrerPolicy="no-referrer"
+                        loading="lazy"
+                        onError={() => markFailed(resolvedSec)}
+                      />
+                    );
+                  })()}
                   <div className="absolute top-4 right-4 opacity-0 group-hover:opacity-100 transition-opacity duration-300">
                     <div className="w-10 h-10 rounded-full bg-white flex items-center justify-center shadow-lg">
                       <ShoppingBag size={16} />

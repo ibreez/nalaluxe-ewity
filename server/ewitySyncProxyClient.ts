@@ -172,6 +172,31 @@ export interface EwitySyncProxyClient {
     actor: EwityActorContext
   ): Promise<Record<string, unknown>>;
   generateConnectionCode(actor: EwityActorContext): Promise<Record<string, unknown>>;
+  previewCatalogueSync(
+    payload: { locationId?: string },
+    actor: EwityActorContext
+  ): Promise<Record<string, unknown>>;
+  startCatalogueSyncJob(
+    payload: { locationId?: string; confirmed: boolean },
+    actor: EwityActorContext
+  ): Promise<Record<string, unknown>>;
+  getCatalogueSyncJob(
+    jobId: string,
+    actor: EwityActorContext
+  ): Promise<Record<string, unknown>>;
+  listCatalogueSyncJobs(
+    limit: number,
+    actor: EwityActorContext
+  ): Promise<Record<string, unknown>>;
+  resumeCatalogueSyncJob(
+    jobId: string,
+    payload: { retryFailedOnly?: boolean },
+    actor: EwityActorContext
+  ): Promise<Record<string, unknown>>;
+  cancelCatalogueSyncJob(
+    jobId: string,
+    actor: EwityActorContext
+  ): Promise<Record<string, unknown>>;
 }
 
 export function createEwitySyncProxyClient(
@@ -316,6 +341,38 @@ export function createEwitySyncProxyClient(
       ),
     generateConnectionCode: (actor) =>
       request('POST', '/api/internal/ewity/connection-code', {}, actor),
+    previewCatalogueSync: (payload, actor) =>
+      request('POST', '/api/internal/ewity/catalogue-sync/preview', payload, actor),
+    startCatalogueSyncJob: (payload, actor) =>
+      request('POST', '/api/internal/ewity/catalogue-sync/jobs', payload, actor),
+    getCatalogueSyncJob: (jobId, actor) =>
+      request(
+        'GET',
+        `/api/internal/ewity/catalogue-sync/jobs/${encodeURIComponent(jobId)}`,
+        undefined,
+        actor
+      ),
+    listCatalogueSyncJobs: (limit, actor) =>
+      request(
+        'GET',
+        `/api/internal/ewity/catalogue-sync/jobs?limit=${encodeURIComponent(String(limit))}`,
+        undefined,
+        actor
+      ),
+    resumeCatalogueSyncJob: (jobId, payload, actor) =>
+      request(
+        'POST',
+        `/api/internal/ewity/catalogue-sync/jobs/${encodeURIComponent(jobId)}/resume`,
+        payload,
+        actor
+      ),
+    cancelCatalogueSyncJob: (jobId, actor) =>
+      request(
+        'POST',
+        `/api/internal/ewity/catalogue-sync/jobs/${encodeURIComponent(jobId)}/cancel`,
+        {},
+        actor
+      ),
   };
 }
 

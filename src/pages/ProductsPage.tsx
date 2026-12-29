@@ -20,6 +20,15 @@ import {
 
 export default function ProductsPage() {
   const { defaultProductImageUrl } = useStorefrontSettings();
+  const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
+  const safeDefaultImage =
+    defaultProductImageUrl && !failedImages[defaultProductImageUrl]
+      ? defaultProductImageUrl
+      : FALLBACK_DEFAULT_PRODUCT_IMAGE;
+  const markImageFailed = (url: string) => {
+    if (!url) return;
+    setFailedImages((prev) => (prev[url] ? prev : { ...prev, [url]: true }));
+  };
   const [allProducts, setAllProducts] = useState<Product[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchParams, setSearchParams] = useSearchParams();
@@ -433,9 +442,25 @@ export default function ProductsPage() {
                             onClick={() => setSearchTerm('')}
                           >
                             <div className="w-10 h-10 rounded-lg overflow-hidden bg-gray-50 shrink-0">
-                              {getProductImageUrl(product) ? (
-                                <img src={getProductImageUrl(product)} alt={product.name} className="w-full h-full object-cover" referrerPolicy="no-referrer" />
-                              ) : null}
+                              {(() => {
+                                const thumbUrl = getProductImageUrl(product);
+                                const resolvedThumb =
+                                  thumbUrl && !failedImages[thumbUrl] ? thumbUrl : safeDefaultImage;
+                                return (
+                                  <img
+                                    src={resolvedThumb}
+                                    alt={product.name}
+                                    className="w-full h-full object-cover"
+                                    referrerPolicy="no-referrer"
+                                    loading="lazy"
+                                    onError={() => {
+                                      if (resolvedThumb !== FALLBACK_DEFAULT_PRODUCT_IMAGE) {
+                                        markImageFailed(resolvedThumb);
+                                      }
+                                    }}
+                                  />
+                                );
+                              })()}
                             </div>
                             <div>
                               <p className="font-bold text-[11px] group-hover:text-black transition-colors">{product.name}</p>
@@ -569,28 +594,46 @@ export default function ProductsPage() {
                   >
                     <Link to={`/product/${product.id}`} className="block flex-1 p-2 sm:p-3 pb-0">
                       <div className="relative aspect-[4/5] rounded-xl overflow-hidden bg-slate-50 transition-all duration-500">
-                        <img 
-                          src={getProductImageUrl(product) || defaultProductImageUrl} 
-                          alt={product.name} 
-                          className={`object-cover w-full h-full transition-all duration-1000 ${product.images?.[1] ? 'group-hover:opacity-0' : 'group-hover:scale-105'}`}
-                          referrerPolicy="no-referrer"
-                          onError={(e) => {
-                            const target = e.currentTarget;
-                            if (!target.src.endsWith(defaultProductImageUrl)) {
-                              target.src = defaultProductImageUrl;
-                            } else if (!target.src.endsWith(FALLBACK_DEFAULT_PRODUCT_IMAGE)) {
-                              target.src = FALLBACK_DEFAULT_PRODUCT_IMAGE;
-                            }
-                          }}
-                        />
-                        {getProductImageUrl(product, 1) ? (
-                          <img 
-                            src={getProductImageUrl(product, 1)} 
-                            alt={`${product.name} alternate`} 
-                            className="absolute inset-0 object-cover w-full h-full opacity-0 group-hover:opacity-100 transition-all duration-1000 scale-105 group-hover:scale-100"
-                            referrerPolicy="no-referrer"
-                          />
-                        ) : null}
+                        {(() => {
+                          const primaryCandidate = getProductImageUrl(product);
+                          const secondaryCandidate = getProductImageUrl(product, 1);
+                          const primaryUrl =
+                            primaryCandidate && !failedImages[primaryCandidate]
+                              ? primaryCandidate
+                              : safeDefaultImage;
+                          const secondaryUrl =
+                            secondaryCandidate &&
+                            secondaryCandidate !== primaryUrl &&
+                            !failedImages[secondaryCandidate]
+                              ? secondaryCandidate
+                              : '';
+                          return (
+                            <>
+                              <img
+                                src={primaryUrl}
+                                alt={product.name}
+                                className={`object-cover w-full h-full transition-all duration-1000 ${secondaryUrl ? 'group-hover:opacity-0' : 'group-hover:scale-105'}`}
+                                referrerPolicy="no-referrer"
+                                loading="lazy"
+                                onError={() => {
+                                  if (primaryUrl !== FALLBACK_DEFAULT_PRODUCT_IMAGE) {
+                                    markImageFailed(primaryUrl);
+                                  }
+                                }}
+                              />
+                              {secondaryUrl ? (
+                                <img
+                                  src={secondaryUrl}
+                                  alt={`${product.name} alternate`}
+                                  className="absolute inset-0 object-cover w-full h-full opacity-0 group-hover:opacity-100 transition-all duration-1000 scale-105 group-hover:scale-100"
+                                  referrerPolicy="no-referrer"
+                                  loading="lazy"
+                                  onError={() => markImageFailed(secondaryUrl)}
+                                />
+                              ) : null}
+                            </>
+                          );
+                        })()}
                         
                         {/* Heart Icon (Desktop Only) */}
                         <button 

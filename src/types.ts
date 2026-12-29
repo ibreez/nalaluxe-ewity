@@ -20,12 +20,16 @@ export interface Variant {
   outOfStock?: boolean;
   unit?: string | null;
   taxes?: any[] | null;
+  image?: string | null;
+  images?: string[];
   attributes: Record<string, string>; // e.g., { "Color": "Navy", "Size": "M" }
 }
 
 export interface ProductImage {
   url: string;
   color?: string | null; // Optional: link to a specific color variant
+  variantId?: string | null; // Optional: link to a specific Ewity variant ID
+  source?: 'ewity' | 'custom';
 }
 
 export interface Product {
@@ -38,6 +42,10 @@ export interface Product {
   isTrending?: boolean;
   category: string;
   images: (ProductImage | string)[];
+  image?: string | null;
+  imageSource?: 'ewity' | 'custom' | 'admin' | 'manual';
+  ewityImages?: ProductImage[];
+  ewityImageUrl?: string | null;
   createdAt?: any;
   updatedAt?: any;
   stock: number;
@@ -259,6 +267,16 @@ export interface EwitySyncCounts {
   failed: number;
 }
 
+export interface EwityImageSyncStats {
+  productsProcessed: number;
+  productsWithImagesReceived: number;
+  productsImagesSaved: number;
+  productsWithoutImages: number;
+  productsWithInvalidUrls: number;
+  imageSyncFailures: number;
+  productsCustomImagesPreserved: number;
+}
+
 export interface EwitySyncLog {
   id: string;
   type: 'full' | 'incremental' | 'webhook' | 'manual';
@@ -266,6 +284,7 @@ export interface EwitySyncLog {
   locationId: string;
   status: 'completed' | 'partial' | 'failed';
   counts: EwitySyncCounts;
+  imageStats?: EwityImageSyncStats;
   errors: string[];
   startedAt: string;
   completedAt: string;
@@ -292,10 +311,88 @@ export interface EwityDashboardState {
     lastSuccessAt: string | null;
     lastError: string | null;
     lastCounts: EwitySyncCounts | null;
+    lastImageStats?: EwityImageSyncStats | null;
     nextScheduledSyncAt: string | null;
     totalSyncedProducts: number;
     failedSyncCount: number;
   };
   logs: EwitySyncLog[];
   iamError: string | null;
+}
+
+export type EwityCatalogueSyncJobStatus =
+  | 'queued'
+  | 'running'
+  | 'paused'
+  | 'completed'
+  | 'partial'
+  | 'failed'
+  | 'cancelled';
+
+export interface EwitySyncFailureRecord {
+  ewityProductId: string;
+  productName: string | null;
+  batchIndex: number;
+  error: string;
+  attempts: number;
+  failedAt: string;
+}
+
+export interface EwityCatalogueSyncPreview {
+  locationId: string;
+  locationName: string | null;
+  storeName: string | null;
+  expectedTotalProducts: number;
+  completenessMode: 'full_catalogue' | 'paginated' | 'unvalidated';
+  fullCatalogueValidated: boolean;
+  validationWarning: string | null;
+  batchSize: number;
+  estimatedBatches: number;
+  maxDeactivationRatio: number;
+  dispatchConfigured: boolean;
+  missingDispatchVars: string[];
+  activeJobId: string | null;
+  activeJobStatus: EwityCatalogueSyncJobStatus | null;
+}
+
+export interface EwityCatalogueSyncJob {
+  jobId: string;
+  locationId: string;
+  locationName: string | null;
+  storeName: string | null;
+  status: EwityCatalogueSyncJobStatus;
+  totalProducts: number;
+  expectedProductCount: number;
+  processedProducts: number;
+  syncedProducts: number;
+  createdProducts: number;
+  updatedProducts: number;
+  failedProducts: number;
+  remainingProducts: number;
+  deactivatedProducts: number;
+  categoriesCreated: number;
+  progressPercentage: number;
+  currentBatch: number;
+  totalBatches: number;
+  batchSize: number;
+  imageStats?: EwityImageSyncStats;
+  completenessMode: 'full_catalogue' | 'paginated' | 'unvalidated';
+  fullCatalogueValidated: boolean;
+  catalogueValidationWarning: string | null;
+  deactivationBlockedReason: string | null;
+  cancelRequested: boolean;
+  retryFailedOnly: boolean;
+  runGeneration: number;
+  startedAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+  lastError: string | null;
+  triggeredBy: string;
+  triggeredByEmail: string | null;
+  durationMs?: number | null;
+  stalled?: boolean;
+  canResume?: boolean;
+  canCancel?: boolean;
+  canRetryFailed?: boolean;
+  failures?: EwitySyncFailureRecord[];
 }

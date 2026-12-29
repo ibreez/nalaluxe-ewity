@@ -12,7 +12,7 @@ import ReviewSection from '../components/ReviewSection';
 import Breadcrumbs from '../components/Breadcrumbs';
 
 import { Product, Category, ProductImage } from '../types';
-import { getProductImageUrl } from '../utils/productUtils';
+import { getAllProductImages, getProductImageUrl, getVariantImageUrl } from '../utils/productUtils';
 import {
   FALLBACK_DEFAULT_PRODUCT_IMAGE,
   useStorefrontSettings,
@@ -77,38 +77,28 @@ export default function ProductDetailPage() {
     setFailedImages({});
   }, [id]);
 
-  const galleryImages = useMemo(() => {
-    if (!product) return [] as { url: string; color?: string | null }[];
-    const list = Array.isArray(product.images) ? product.images : [];
-    const normalized = list
-      .map((img) => {
-        if (typeof img === 'string') {
-          return { url: img.trim(), color: null };
-        }
-        return { url: (img?.url || '').trim(), color: img?.color ?? null };
-      })
-      .filter((img) => img.url.length > 0 && !failedImages[img.url]);
-
-    if (normalized.length > 0) return normalized;
-
-    // Defensive fallback if a legacy document stored a single image field instead of images[]
-    const legacyProduct = product as unknown as Record<string, unknown>;
-    const legacyUrl = [legacyProduct.imageUrl, legacyProduct.image_url, legacyProduct.image]
-      .find((v): v is string => typeof v === 'string' && v.trim().length > 0)
-      ?.trim();
-    if (legacyUrl && !failedImages[legacyUrl]) {
-      return [{ url: legacyUrl, color: null }];
-    }
-
-    return [];
-  }, [product, failedImages]);
-
   const selectedVariant = useMemo(() => {
     if (!product?.variants || Object.keys(selectedAttributes).length === 0) return null;
     return product.variants.find(v => 
       v.attributes && Object.entries(selectedAttributes).every(([key, val]) => v.attributes[key] === val)
     );
   }, [product?.variants, selectedAttributes]);
+
+  const galleryImages = useMemo(() => {
+    if (!product) return [] as { url: string; color?: string | null; variantId?: string | null }[];
+    const all = getAllProductImages(product, { exclude: failedImages });
+    if (all.length === 0) return [];
+
+    // Prioritize matching variant image first when user switches variant / color
+    const preferredVariantUrl = getVariantImageUrl(product, selectedVariant, selectedAttributes);
+    if (preferredVariantUrl && !failedImages[preferredVariantUrl]) {
+      const matchIdx = all.findIndex((img) => img.url === preferredVariantUrl);
+      if (matchIdx > 0) {
+        return [all[matchIdx], ...all.slice(0, matchIdx), ...all.slice(matchIdx + 1)];
+      }
+    }
+    return all;
+  }, [product, failedImages, selectedVariant, selectedAttributes]);
 
   const currentPrice = selectedVariant?.price || product?.salePrice || product?.price || 0;
   const currentStock = selectedVariant ? selectedVariant.stock : product?.stock || 0;
@@ -239,7 +229,7 @@ export default function ProductDetailPage() {
       name: product.name,
       price: currentPrice,
       quantity: 1,
-      image: getProductImageUrl(product) || safeDefaultImage,
+      image: getVariantImageUrl(product, selectedVariant, selectedAttributes) || safeDefaultImage,
       variant: Object.keys(variantData).length > 0 ? variantData : undefined
     }));
 
@@ -323,6 +313,7 @@ export default function ProductDetailPage() {
                         alt={product.name}
                         className="w-full h-full object-cover transition-transform duration-[2s] group-hover:scale-105"
                         referrerPolicy="no-referrer"
+                        loading={i === 0 ? 'eager' : 'lazy'}
                         onError={() => {
                           setFailedImages((prev) =>
                             prev[img.url] ? prev : { ...prev, [img.url]: true }
@@ -567,6 +558,7 @@ export default function ProductDetailPage() {
                           alt={p.name} 
                           className="w-full h-full object-cover transition-transform duration-[2s] group-hover:scale-105"
                           referrerPolicy="no-referrer"
+                          loading="lazy"
                           onError={() => {
                             const url = getProductImageUrl(p);
                             if (url) {
@@ -582,6 +574,7 @@ export default function ProductDetailPage() {
                           alt={p.name}
                           className="w-full h-full object-cover transition-transform duration-[2s] group-hover:scale-105"
                           referrerPolicy="no-referrer"
+                          loading="lazy"
                           onError={() => {
                             if (safeDefaultImage !== FALLBACK_DEFAULT_PRODUCT_IMAGE) {
                               setFailedImages((prev) =>

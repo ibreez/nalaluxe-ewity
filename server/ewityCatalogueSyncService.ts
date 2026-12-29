@@ -34,12 +34,53 @@ export interface SyncCounts {
   failed: number;
 }
 
+export interface ImageSyncStats {
+  productsProcessed: number;
+  productsWithImagesReceived: number;
+  productsImagesSaved: number;
+  productsWithoutImages: number;
+  productsWithInvalidUrls: number;
+  imageSyncFailures: number;
+  productsCustomImagesPreserved: number;
+}
+
+export function createEmptyImageSyncStats(): ImageSyncStats {
+  return {
+    productsProcessed: 0,
+    productsWithImagesReceived: 0,
+    productsImagesSaved: 0,
+    productsWithoutImages: 0,
+    productsWithInvalidUrls: 0,
+    imageSyncFailures: 0,
+    productsCustomImagesPreserved: 0,
+  };
+}
+
+export function mergeImageSyncStats(
+  target: ImageSyncStats,
+  delta: Partial<ImageSyncStats> | null | undefined
+): ImageSyncStats {
+  if (!delta) return target;
+  target.productsProcessed += Math.max(0, Number(delta.productsProcessed || 0));
+  target.productsWithImagesReceived += Math.max(0, Number(delta.productsWithImagesReceived || 0));
+  target.productsImagesSaved += Math.max(0, Number(delta.productsImagesSaved || 0));
+  target.productsWithoutImages += Math.max(0, Number(delta.productsWithoutImages || 0));
+  target.productsWithInvalidUrls += Math.max(0, Number(delta.productsWithInvalidUrls || 0));
+  target.imageSyncFailures += Math.max(0, Number(delta.imageSyncFailures || 0));
+  target.productsCustomImagesPreserved += Math.max(
+    0,
+    Number(delta.productsCustomImagesPreserved || 0)
+  );
+  return target;
+}
+
 export interface SyncRunResult {
   logId: string;
   type: SyncType;
   locationId: string;
   status: 'completed' | 'partial' | 'failed';
   counts: SyncCounts;
+  imageStats?: ImageSyncStats;
   errors: string[];
   startedAt: string;
   completedAt: string;
@@ -338,23 +379,50 @@ function mergePreservedVariantPrices(
     return incomingVariants;
   }
   const existingPriceById = new Map<string, number>();
+  const existingImagesById = new Map<string, { image: string | null; images: string[] }>();
   for (const v of existingVariantsRaw) {
     if (!v || typeof v !== 'object') continue;
     const rec = v as Record<string, unknown>;
     const key = toStringOrNull(rec.ewityVariantId ?? rec.id);
+    if (!key) continue;
     const price = toFiniteNumber(rec.price, 0);
-    if (key && price > 0) {
+    if (price > 0) {
       existingPriceById.set(key, price);
+    }
+    const existingList: string[] = [];
+    const seen = new Set<string>();
+    const addExisting = (raw: unknown) => {
+      const checked = normalizeAndValidateImageUrl(raw);
+      if (checked.url && !seen.has(checked.url)) {
+        seen.add(checked.url);
+        existingList.push(checked.url);
+      }
+    };
+    if (rec.image) addExisting(rec.image);
+    if (Array.isArray(rec.images)) {
+      for (const entry of rec.images) addExisting(entry);
+    }
+    if (existingList.length > 0) {
+      existingImagesById.set(key, {
+        image: existingList[0],
+        images: existingList,
+      });
     }
   }
   return incomingVariants.map((v) => {
-    const incomingPrice = toFiniteNumber(v.price, 0);
-    if (incomingPrice > 0) return v;
     const key = toStringOrNull(v.ewityVariantId ?? v.id);
-    if (key && existingPriceById.has(key)) {
-      return { ...v, price: existingPriceById.get(key)! };
+    let next = v;
+    const incomingPrice = toFiniteNumber(v.price, 0);
+    if (incomingPrice <= 0 && key && existingPriceById.has(key)) {
+      next = { ...next, price: existingPriceById.get(key)! };
     }
-    return v;
+    const incomingImages = Array.isArray(v.images) ? v.images.filter(Boolean) : [];
+    const hasIncomingImage = Boolean(v.image) || incomingImages.length > 0;
+    if (!hasIncomingImage && key && existingImagesById.has(key)) {
+      const saved = existingImagesById.get(key)!;
+      next = { ...next, image: saved.image, images: saved.images };
+    }
+    return next;
   });
 }
 
@@ -392,25 +460,339 @@ function toStringOrNull(value: unknown): string | null {
   return s.length > 0 ? s : null;
 }
 
-function extractImageUrl(raw: Record<string, unknown>): string | null {
-  const candidates = [
-    raw.image_url,
-    raw.image,
-    raw.thumbnail_url,
-    Array.isArray(raw.images) ? raw.images[0] : null,
-  ];
-  for (const c of candidates) {
-    if (typeof c === 'string' && c.trim().startsWith('http')) {
-      return c.trim();
+export interface NormalizedProductImage {
+  url: string;
+  color: string | null;
+  variantId?: string | null;
+  source?: 'ewity' | 'custom';
+}
+
+export interface ExtractedProductImages {
+  images: NormalizedProductImage[];
+  primaryImageUrl: string | null;
+  receivedCount: number;
+  invalidCount: number;
+  variantImagesByKey: Map<string, string[]>;
+}
+
+const IMAGE_OBJECT_URL_KEYS = [
+  'url',
+  'src',
+  'path',
+  'full',
+  'original',
+  'large',
+  'medium',
+  'small',
+  'thumbnail',
+  'thumbnail_url',
+  'image_url',
+  'image',
+  'secure_url',
+  'link',
+  'file_url',
+  'public_url',
+] as const;
+
+const PRODUCT_PRIMARY_IMAGE_KEYS = [
+  'thumbnail',
+  'image_url',
+  'image',
+  'thumbnail_url',
+  'main_image',
+  'primary_image',
+  'featured_image',
+  'photo',
+  'picture',
+  'media',
+] as const;
+
+const PRODUCT_GALLERY_IMAGE_KEYS = ['images', 'gallery', 'photos'] as const;
+
+function isPrivateOrLocalHostname(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    host === 'localhost' ||
+    host === '127.0.0.1' ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal')
+  ) {
+    return true;
+  }
+  const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const a = Number(ipv4Match[1]);
+    const b = Number(ipv4Match[2]);
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+  }
+  if (/^(fc|fd|fe80)/i.test(host)) return true;
+  return false;
+}
+
+/**
+ * Validates and normalizes an external image URL returned by Ewity POS.
+ * Allows strictly http/https URLs (normalizing protocol-relative `//host/...` to https).
+ * Rejects malformed strings, javascript:/data:/file: schemes, credentials, control chars,
+ * and loopback/private/link-local hosts.
+ */
+export function normalizeAndValidateImageUrl(raw: unknown): {
+  url: string | null;
+  invalid: boolean;
+} {
+  if (raw === undefined || raw === null) {
+    return { url: null, invalid: false };
+  }
+  if (typeof raw !== 'string') {
+    return { url: null, invalid: true };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { url: null, invalid: false };
+  }
+  // Reject ASCII control characters / embedded whitespace inside URL
+  if (/[\x00-\x1f\x7f\s]/.test(trimmed)) {
+    return { url: null, invalid: true };
+  }
+
+  const candidate = trimmed.startsWith('//') ? `https:${trimmed}` : trimmed;
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    return { url: null, invalid: true };
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { url: null, invalid: true };
+  }
+  if (!parsed.hostname || !parsed.hostname.includes('.')) {
+    return { url: null, invalid: true };
+  }
+  if (parsed.username || parsed.password) {
+    return { url: null, invalid: true };
+  }
+  if (isPrivateOrLocalHostname(parsed.hostname)) {
+    return { url: null, invalid: true };
+  }
+
+  // Reject bare origins without a resource path or query
+  if ((!parsed.pathname || parsed.pathname === '/') && !parsed.search) {
+    return { url: null, invalid: true };
+  }
+
+  return { url: parsed.toString(), invalid: false };
+}
+
+function collectCandidateUrls(
+  raw: unknown,
+  out: Array<{ rawUrl: unknown; color: string | null }>,
+  inheritedColor: string | null = null,
+  depth: number = 0
+): void {
+  if (raw === undefined || raw === null || depth > 3) return;
+  if (typeof raw === 'string') {
+    if (raw.trim().length > 0) {
+      out.push({ rawUrl: raw, color: inheritedColor });
     }
-    if (c && typeof c === 'object' && 'url' in c) {
-      const u = (c as { url?: unknown }).url;
-      if (typeof u === 'string' && u.trim().startsWith('http')) {
-        return u.trim();
+    return;
+  }
+  if (Array.isArray(raw)) {
+    for (const entry of raw) {
+      collectCandidateUrls(entry, out, inheritedColor, depth + 1);
+    }
+    return;
+  }
+  if (typeof raw === 'object') {
+    const obj = raw as Record<string, unknown>;
+    const objColor =
+      toStringOrNull(obj.color ?? obj.colour ?? obj.variant_color) || inheritedColor;
+    let foundNestedKey = false;
+    for (const key of IMAGE_OBJECT_URL_KEYS) {
+      if (key in obj && obj[key] !== undefined && obj[key] !== null) {
+        const val = obj[key];
+        if (typeof val === 'string') {
+          if (val.trim().length > 0) {
+            out.push({ rawUrl: val, color: objColor });
+            foundNestedKey = true;
+          }
+          // Prefer highest-priority valid string URL field per object (e.g., original over small)
+          break;
+        }
+        if (typeof val === 'object') {
+          collectCandidateUrls(val, out, objColor, depth + 1);
+          foundNestedKey = true;
+        }
+      }
+    }
+    if (!foundNestedKey && Array.isArray(obj.images)) {
+      collectCandidateUrls(obj.images, out, objColor, depth + 1);
+    }
+    return;
+  }
+  // Unexpected non-null primitive (e.g., number/boolean) inside an image field
+  out.push({ rawUrl: raw, color: inheritedColor });
+}
+
+function extractVariantColor(
+  rawVariant: Record<string, unknown>,
+  parentAttrNames?: { attr1: string | null; attr2: string | null; attr3: string | null }
+): string | null {
+  const attrs = rawVariant.attributes;
+  if (attrs && typeof attrs === 'object' && !Array.isArray(attrs)) {
+    for (const [k, v] of Object.entries(attrs as Record<string, unknown>)) {
+      if (/colou?r/i.test(k)) {
+        const c = toStringOrNull(v);
+        if (c) return c;
       }
     }
   }
-  return null;
+  const attrPairs: Array<[string | null | undefined, unknown]> = [
+    [parentAttrNames?.attr1, rawVariant.attr_value_1],
+    [parentAttrNames?.attr2, rawVariant.attr_value_2],
+    [parentAttrNames?.attr3, rawVariant.attr_value_3],
+  ];
+  for (const [label, val] of attrPairs) {
+    if (label && /colou?r/i.test(label)) {
+      const c = toStringOrNull(val);
+      if (c) return c;
+    }
+  }
+  return toStringOrNull(rawVariant.color ?? rawVariant.colour);
+}
+
+/**
+ * Extracts primary product image, additional gallery images, and variant-specific images
+ * from an Ewity Platform API product payload. Preserves primary-first ordering,
+ * deduplicates normalized URLs, and handles missing/null/malformed values safely.
+ */
+export function extractProductImages(
+  rawProduct: Record<string, unknown>,
+  rawVariants: Array<Record<string, unknown>> = [],
+  parentAttrNames?: { attr1: string | null; attr2: string | null; attr3: string | null }
+): ExtractedProductImages {
+  const seenUrls = new Set<string>();
+  const images: NormalizedProductImage[] = [];
+  const variantImagesByKey = new Map<string, string[]>();
+  let invalidCount = 0;
+
+  const pushValidated = (
+    rawCandidate: unknown,
+    meta: { color: string | null; variantId?: string | null },
+    variantBucket?: string[]
+  ) => {
+    const checked = normalizeAndValidateImageUrl(rawCandidate);
+    if (!checked.url) {
+      if (checked.invalid) invalidCount += 1;
+      return;
+    }
+    if (variantBucket && !variantBucket.includes(checked.url)) {
+      variantBucket.push(checked.url);
+    }
+    if (seenUrls.has(checked.url)) {
+      // If an earlier gallery entry lacked color/variantId, enrich it gently
+      if (meta.color || meta.variantId) {
+        const existing = images.find((img) => img.url === checked.url);
+        if (existing) {
+          if (!existing.color && meta.color) existing.color = meta.color;
+          if (!existing.variantId && meta.variantId) existing.variantId = meta.variantId;
+        }
+      }
+      return;
+    }
+    seenUrls.add(checked.url);
+    images.push({
+      url: checked.url,
+      color: meta.color,
+      ...(meta.variantId ? { variantId: meta.variantId } : {}),
+      source: 'ewity',
+    });
+  };
+
+  // 1. Product primary image fields first (Ewity API documents `thumbnail` as primary)
+  const productCandidates: Array<{ rawUrl: unknown; color: string | null }> = [];
+  for (const key of PRODUCT_PRIMARY_IMAGE_KEYS) {
+    if (key in rawProduct) {
+      collectCandidateUrls(rawProduct[key], productCandidates, null);
+    }
+  }
+  // 2. Additional product gallery arrays
+  for (const key of PRODUCT_GALLERY_IMAGE_KEYS) {
+    if (key in rawProduct) {
+      collectCandidateUrls(rawProduct[key], productCandidates, null);
+    }
+  }
+  for (const c of productCandidates) {
+    pushValidated(c.rawUrl, { color: c.color });
+  }
+
+  // 3. Variant-level images (thumbnail, images[], image_url, image, etc.)
+  const variantsToInspect =
+    rawVariants.length > 0
+      ? rawVariants
+      : Array.isArray(rawProduct.variants)
+        ? (rawProduct.variants as Array<Record<string, unknown>>)
+        : [];
+
+  const effectiveAttrNames = parentAttrNames || {
+    attr1: toStringOrNull(rawProduct.attr_name_1),
+    attr2: toStringOrNull(rawProduct.attr_name_2),
+    attr3: toStringOrNull(rawProduct.attr_name_3),
+  };
+
+  for (const rawVar of variantsToInspect) {
+    if (!rawVar || typeof rawVar !== 'object') continue;
+    const varId = toStringOrNull(rawVar.id ?? rawVar.variant_id);
+    const varColor = extractVariantColor(rawVar, effectiveAttrNames);
+    const varCandidates: Array<{ rawUrl: unknown; color: string | null }> = [];
+    for (const key of PRODUCT_PRIMARY_IMAGE_KEYS) {
+      if (key in rawVar) {
+        collectCandidateUrls(rawVar[key], varCandidates, varColor);
+      }
+    }
+    for (const key of PRODUCT_GALLERY_IMAGE_KEYS) {
+      if (key in rawVar) {
+        collectCandidateUrls(rawVar[key], varCandidates, varColor);
+      }
+    }
+    const bucket: string[] = [];
+    for (const c of varCandidates) {
+      pushValidated(c.rawUrl, { color: c.color, variantId: varId }, bucket);
+    }
+    if (varId && bucket.length > 0) {
+      variantImagesByKey.set(varId, bucket);
+    }
+  }
+
+  return {
+    images,
+    primaryImageUrl: images.length > 0 ? images[0].url : null,
+    receivedCount: images.length,
+    invalidCount,
+    variantImagesByKey,
+  };
+}
+
+function hasValidExistingImages(existingImagesRaw: unknown): boolean {
+  if (!Array.isArray(existingImagesRaw) || existingImagesRaw.length === 0) return false;
+  return existingImagesRaw.some((entry) => {
+    if (typeof entry === 'string') return Boolean(normalizeAndValidateImageUrl(entry).url);
+    if (entry && typeof entry === 'object' && 'url' in entry) {
+      return Boolean(normalizeAndValidateImageUrl((entry as { url?: unknown }).url).url);
+    }
+    return false;
+  });
+}
+
+export function isCustomImageSource(existingData: Record<string, unknown>): boolean {
+  const src = toStringOrNull(existingData.imageSource)?.toLowerCase();
+  if (src === 'custom' || src === 'admin' || src === 'manual') return true;
+  if (existingData.hasCustomImages === true) return true;
+  return false;
 }
 
 function extractPrice(raw: Record<string, unknown>): number {
@@ -537,6 +919,28 @@ function normalizeVariant(
     }
   }
 
+  // Preserve normalized variant-level images when supplied by Ewity
+  const rawVariantImageCandidates: Array<{ rawUrl: unknown; color: string | null }> = [];
+  for (const key of PRODUCT_PRIMARY_IMAGE_KEYS) {
+    if (key in rawVariant) {
+      collectCandidateUrls(rawVariant[key], rawVariantImageCandidates, null);
+    }
+  }
+  for (const key of PRODUCT_GALLERY_IMAGE_KEYS) {
+    if (key in rawVariant) {
+      collectCandidateUrls(rawVariant[key], rawVariantImageCandidates, null);
+    }
+  }
+  const variantImages: string[] = [];
+  const seenVarUrls = new Set<string>();
+  for (const candidate of rawVariantImageCandidates) {
+    const checked = normalizeAndValidateImageUrl(candidate.rawUrl);
+    if (checked.url && !seenVarUrls.has(checked.url)) {
+      seenVarUrls.add(checked.url);
+      variantImages.push(checked.url);
+    }
+  }
+
   return {
     id: ewityVariantId || sku || slugify(name || 'default') || 'default',
     ewityVariantId,
@@ -553,6 +957,9 @@ function normalizeVariant(
         (rawVariant.units as Record<string, unknown> | undefined)?.name
     ),
     taxes: Array.isArray(rawVariant.taxes) ? rawVariant.taxes : null,
+    ...(variantImages.length > 0
+      ? { image: variantImages[0], images: variantImages }
+      : {}),
   };
 }
 
@@ -856,6 +1263,7 @@ export async function upsertEwityProduct(
   options?: {
     db?: typeof adminDb;
     errors?: string[];
+    imageStats?: ImageSyncStats;
   }
 ) {
   const db = options?.db || adminDb;
@@ -933,7 +1341,45 @@ export async function upsertEwityProduct(
       (rawProduct.units as Record<string, unknown> | undefined)?.name
   );
   const taxInfo = rawProduct.taxes ?? rawProduct.tax ?? null;
-  const imageUrl = extractImageUrl(rawProduct);
+  const imageStats = options?.imageStats;
+  let extractedImages: ExtractedProductImages = {
+    images: [],
+    primaryImageUrl: null,
+    receivedCount: 0,
+    invalidCount: 0,
+    variantImagesByKey: new Map(),
+  };
+  try {
+    extractedImages = extractProductImages(rawProduct, rawVariants, parentAttrNames);
+  } catch (imgErr) {
+    if (imageStats) imageStats.imageSyncFailures += 1;
+    if (options?.errors && options.errors.length < 50) {
+      options.errors.push(
+        `Product ${ewityProductId} image extraction error: ${
+          imgErr instanceof Error ? imgErr.message : String(imgErr)
+        }`
+      );
+    }
+  }
+  if (imageStats) {
+    imageStats.productsProcessed += 1;
+    if (extractedImages.receivedCount > 0) {
+      imageStats.productsWithImagesReceived += 1;
+    } else {
+      imageStats.productsWithoutImages += 1;
+    }
+    if (extractedImages.invalidCount > 0) {
+      imageStats.productsWithInvalidUrls += 1;
+    }
+  }
+
+  const normalizedImageDocs = extractedImages.images.map((img) => ({
+    url: img.url,
+    color: img.color ?? null,
+    ...(img.variantId ? { variantId: img.variantId } : {}),
+    source: 'ewity' as const,
+  }));
+  const primaryImageUrl = extractedImages.primaryImageUrl;
   const categoryId = options?.db
     ? 'uncategorized'
     : await ensureCategory(rawProduct, locationId, categoryCache, counts);
@@ -1005,7 +1451,14 @@ export async function upsertEwityProduct(
       if (!canonicalSnap.exists) {
         mergePayload.description = toStringOrNull(rawProduct.description) || '';
         mergePayload.salePrice = null;
-        mergePayload.images = imageUrl ? [{ url: imageUrl, color: null }] : [];
+        mergePayload.images = normalizedImageDocs;
+        mergePayload.image = primaryImageUrl;
+        mergePayload.ewityImages = normalizedImageDocs;
+        mergePayload.ewityImageUrl = primaryImageUrl;
+        if (normalizedImageDocs.length > 0) {
+          mergePayload.imageSource = 'ewity';
+          if (imageStats) imageStats.productsImagesSaved += 1;
+        }
         mergePayload.isTrending = false;
         mergePayload.attributes = [];
         mergePayload.createdAt = FieldValue.serverTimestamp();
@@ -1015,11 +1468,23 @@ export async function upsertEwityProduct(
         if (!canonicalData.description && rawProduct.description) {
           mergePayload.description = String(rawProduct.description);
         }
-        if (
-          imageUrl &&
-          (!Array.isArray(canonicalData.images) || canonicalData.images.length === 0)
-        ) {
-          mergePayload.images = [{ url: imageUrl, color: null }];
+        const canonicalHasValidImages = hasValidExistingImages(canonicalData.images);
+        const canonicalIsCustom = isCustomImageSource(canonicalData);
+        const canonicalIsEwityManaged = canonicalData.imageSource === 'ewity';
+
+        if (normalizedImageDocs.length > 0) {
+          mergePayload.ewityImages = normalizedImageDocs;
+          mergePayload.ewityImageUrl = primaryImageUrl;
+          if (!canonicalIsCustom && (!canonicalHasValidImages || canonicalIsEwityManaged)) {
+            mergePayload.images = normalizedImageDocs;
+            mergePayload.image = primaryImageUrl;
+            mergePayload.imageSource = 'ewity';
+            if (imageStats) imageStats.productsImagesSaved += 1;
+          } else if (imageStats) {
+            imageStats.productsCustomImagesPreserved += 1;
+          }
+        } else if (canonicalHasValidImages && imageStats) {
+          imageStats.productsCustomImagesPreserved += 1;
         }
         await canonicalRef.set(mergePayload, { merge: true });
         counts.updated += 1;
@@ -1034,7 +1499,11 @@ export async function upsertEwityProduct(
       price: basePrice,
       salePrice: null,
       category: categoryId,
-      images: imageUrl ? [{ url: imageUrl, color: null }] : [],
+      images: normalizedImageDocs,
+      image: primaryImageUrl,
+      ewityImages: normalizedImageDocs,
+      ewityImageUrl: primaryImageUrl,
+      ...(normalizedImageDocs.length > 0 ? { imageSource: 'ewity' } : {}),
       stock: totalStock,
       hasStockCount,
       isTrending: false,
@@ -1055,6 +1524,9 @@ export async function upsertEwityProduct(
       createdAt: FieldValue.serverTimestamp(),
       updatedAt: FieldValue.serverTimestamp(),
     });
+    if (normalizedImageDocs.length > 0 && imageStats) {
+      imageStats.productsImagesSaved += 1;
+    }
     counts.created += 1;
     return;
   }
@@ -1106,12 +1578,30 @@ export async function upsertEwityProduct(
     updatePayload.description = String(rawProduct.description);
   }
 
-  // Only populate image from Ewity if website product has no images yet
-  if (
-    imageUrl &&
-    (!Array.isArray(existingData.images) || existingData.images.length === 0)
-  ) {
-    updatePayload.images = [{ url: imageUrl, color: null }];
+  // Strict image preservation & Ewity image refresh:
+  // - Always store latest valid Ewity images under ewityImages/ewityImageUrl.
+  // - Preserve existing custom/admin images (imageSource: 'admin' | 'custom' | 'manual' or hasCustomImages).
+  // - Preserve existing valid images whenever Ewity returns no usable image.
+  // - For legacy products with valid images and no imageSource tag, preserve conservatively
+  //   so manually curated storefront photography is never overwritten.
+  // - Refresh storefront images/image when empty OR explicitly managed by Ewity (imageSource: 'ewity').
+  const existingHasValidImages = hasValidExistingImages(existingData.images);
+  const existingIsCustom = isCustomImageSource(existingData);
+  const existingIsEwityManaged = existingData.imageSource === 'ewity';
+
+  if (normalizedImageDocs.length > 0) {
+    updatePayload.ewityImages = normalizedImageDocs;
+    updatePayload.ewityImageUrl = primaryImageUrl;
+    if (!existingIsCustom && (!existingHasValidImages || existingIsEwityManaged)) {
+      updatePayload.images = normalizedImageDocs;
+      updatePayload.image = primaryImageUrl;
+      updatePayload.imageSource = 'ewity';
+      if (imageStats) imageStats.productsImagesSaved += 1;
+    } else if (imageStats) {
+      imageStats.productsCustomImagesPreserved += 1;
+    }
+  } else if (existingHasValidImages && imageStats) {
+    imageStats.productsCustomImagesPreserved += 1;
   }
 
   await existingDoc.ref.set(updatePayload, { merge: true });
@@ -1175,6 +1665,7 @@ export async function runFullCatalogueSync(
     categoriesCreated: 0,
     failed: 0,
   };
+  const imageStats = createEmptyImageSyncStats();
   const errors: string[] = [];
   const seenEwityProductIds = new Set<string>();
   const categoryCache = new Map<string, string>();
@@ -1251,7 +1742,7 @@ export async function runFullCatalogueSync(
             categoryCache,
             counts,
             seenEwityProductIds,
-            deps?.db ? { db, errors } : { errors }
+            deps?.db ? { db, errors, imageStats } : { errors, imageStats }
           );
         } catch (itemErr) {
           counts.failed += 1;
@@ -1401,6 +1892,7 @@ export async function runFullCatalogueSync(
       locationId,
       status: runStatus,
       counts,
+      imageStats,
       errors,
       startedAt,
       completedAt,
@@ -1417,6 +1909,7 @@ export async function runFullCatalogueSync(
         ...(runStatus !== 'failed' ? { lastSuccessAt: FieldValue.serverTimestamp() } : {}),
         lastError: errors.length > 0 ? errors[0] : null,
         lastCounts: counts,
+        lastImageStats: imageStats,
         onlineLocationId: locationId,
         nextScheduledSyncAt,
         updatedAt: FieldValue.serverTimestamp(),
@@ -1430,6 +1923,7 @@ export async function runFullCatalogueSync(
       locationId,
       status: runStatus,
       counts,
+      imageStats,
       errors,
       startedAt,
       completedAt,
@@ -1449,6 +1943,7 @@ export async function runFullCatalogueSync(
         locationId,
         status: 'failed',
         counts,
+        imageStats,
         errors,
         startedAt,
         completedAt,
@@ -1466,6 +1961,7 @@ export async function runFullCatalogueSync(
             lastSyncStatus: 'failed',
             lastError: errMsg,
             lastCounts: counts,
+            lastImageStats: imageStats,
             onlineLocationId: locationId,
             updatedAt: FieldValue.serverTimestamp(),
           },
@@ -1535,6 +2031,7 @@ export async function runIncrementalVariantLookup(
     categoriesCreated: 0,
     failed: 0,
   };
+  const imageStats = createEmptyImageSyncStats();
   const errors: string[] = [];
   const seenEwityProductIds = new Set<string>();
   const categoryCache = new Map<string, string>();
@@ -1568,7 +2065,7 @@ export async function runIncrementalVariantLookup(
           categoryCache,
           counts,
           seenEwityProductIds,
-          deps?.db ? { db, errors } : { errors }
+          deps?.db ? { db, errors, imageStats } : { errors, imageStats }
         );
       } catch (err) {
         counts.failed += 1;
@@ -1657,6 +2154,7 @@ export async function runIncrementalVariantLookup(
       locationId,
       status: runStatus,
       counts,
+      imageStats,
       errors,
       startedAt,
       completedAt,
@@ -1670,6 +2168,7 @@ export async function runIncrementalVariantLookup(
         lastSuccessAt: FieldValue.serverTimestamp(),
         lastError: errors.length > 0 ? errors[0] : null,
         lastCounts: counts,
+        lastImageStats: imageStats,
         onlineLocationId: locationId,
         updatedAt: FieldValue.serverTimestamp(),
       },
@@ -1682,6 +2181,7 @@ export async function runIncrementalVariantLookup(
       locationId,
       status: runStatus,
       counts,
+      imageStats,
       errors,
       startedAt,
       completedAt,
@@ -1813,6 +2313,7 @@ export async function getSafeEwityDashboardState() {
           ?.toISOString() || null,
       lastError: statusDoc.lastError || null,
       lastCounts: statusDoc.lastCounts || null,
+      lastImageStats: statusDoc.lastImageStats || null,
       nextScheduledSyncAt: statusDoc.nextScheduledSyncAt || null,
       totalSyncedProducts,
       failedSyncCount,

@@ -759,7 +759,8 @@ test('11. AdminEwity.tsx uses same-origin authFetch and exact ewity-sync Cloud R
   assert.ok(source.includes("authFetch('/api/admin/integrations/ewity/status')"));
   assert.ok(source.includes("authFetch('/api/admin/integrations/ewity/stores')"));
   assert.ok(source.includes("authFetch('/api/admin/integrations/ewity/config'"));
-  assert.ok(source.includes("authFetch('/api/admin/integrations/ewity/sync'"));
+  assert.ok(source.includes("authFetch('/api/admin/integrations/ewity/sync/preview'"));
+  assert.ok(source.includes("authFetch('/api/admin/integrations/ewity/sync/jobs'"));
   assert.ok(
     !source.includes("authFetch('https://ewity-sync"),
     'Browser must never call ewity-sync directly'

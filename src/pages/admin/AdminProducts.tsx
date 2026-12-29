@@ -17,6 +17,7 @@ export default function AdminProducts() {
   const [products, setProducts] = useState<Product[]>([]);
   const [categories, setCategories] = useState<Record<string, string>>({});
   const [loading, setLoading] = useState(true);
+  const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
   const [searchTerm, setSearchTerm] = useState('');
   const [categoryFilter, setCategoryFilter] = useState('all');
   const [stockFilter, setStockFilter] = useState<StockFilter>('all');
@@ -332,15 +333,26 @@ export default function AdminProducts() {
                     <td className="px-6 py-4">
                       <div className="flex items-center gap-3.5">
                         <div className="w-12 h-12 rounded-xl bg-zinc-100 overflow-hidden shrink-0 border border-zinc-200 flex items-center justify-center">
-                          {getProductImageUrl(product) ? (
-                            <img
-                              src={getProductImageUrl(product)}
-                              alt={product.name}
-                              className="w-full h-full object-cover"
-                            />
-                          ) : (
-                            <Package size={18} className="text-zinc-400" />
-                          )}
+                          {(() => {
+                            const thumbUrl = getProductImageUrl(product);
+                            if (thumbUrl && !failedImages[thumbUrl]) {
+                              return (
+                                <img
+                                  src={thumbUrl}
+                                  alt={product.name}
+                                  className="w-full h-full object-cover"
+                                  referrerPolicy="no-referrer"
+                                  loading="lazy"
+                                  onError={() =>
+                                    setFailedImages((prev) =>
+                                      prev[thumbUrl] ? prev : { ...prev, [thumbUrl]: true }
+                                    )
+                                  }
+                                />
+                              );
+                            }
+                            return <Package size={18} className="text-zinc-400" />;
+                          })()}
                         </div>
                         <div className="min-w-0">
                           <p className="font-semibold text-zinc-900 text-sm truncate max-w-[220px]">

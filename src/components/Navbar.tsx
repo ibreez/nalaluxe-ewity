@@ -10,6 +10,10 @@ import BannerDisplay from './BannerDisplay';
 
 import { Product, Category } from '../types';
 import { getProductImageUrl } from '../utils/productUtils';
+import {
+  FALLBACK_DEFAULT_PRODUCT_IMAGE,
+  useStorefrontSettings,
+} from '../context/StorefrontSettingsContext';
 
 const TILE_ASPECT_RATIO = 4 / 5; // Matches existing aspect-[4/5] tile proportion
 const MIN_READABLE_TILE_WIDTH = 128;
@@ -191,6 +195,16 @@ function computeMegaMenuLayout(
 export default function Navbar() {
   const [isScrolled, setIsScrolled] = useState(false);
   const [isSearchOpen, setIsSearchOpen] = useState(false);
+  const { defaultProductImageUrl } = useStorefrontSettings();
+  const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
+  const safeDefaultImage =
+    defaultProductImageUrl && !failedImages[defaultProductImageUrl]
+      ? defaultProductImageUrl
+      : FALLBACK_DEFAULT_PRODUCT_IMAGE;
+  const markImageFailed = (url: string) => {
+    if (!url || url === FALLBACK_DEFAULT_PRODUCT_IMAGE) return;
+    setFailedImages((prev) => (prev[url] ? prev : { ...prev, [url]: true }));
+  };
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [isAccountOpen, setIsAccountOpen] = useState(false);
   const [isMegaMenuOpen, setIsMegaMenuOpen] = useState(false);
@@ -596,9 +610,21 @@ export default function Navbar() {
                           onClick={() => setIsSearchOpen(false)}
                         >
                           <div className="w-20 h-20 overflow-hidden bg-luxury-sand/20 shrink-0">
-                            {getProductImageUrl(product) ? (
-                              <img src={getProductImageUrl(product)} alt={product.name} className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-1000" />
-                            ) : null}
+                            {(() => {
+                              const thumbUrl = getProductImageUrl(product);
+                              const resolvedThumb =
+                                thumbUrl && !failedImages[thumbUrl] ? thumbUrl : safeDefaultImage;
+                              return (
+                                <img
+                                  src={resolvedThumb}
+                                  alt={product.name}
+                                  className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-1000"
+                                  referrerPolicy="no-referrer"
+                                  loading="lazy"
+                                  onError={() => markImageFailed(resolvedThumb)}
+                                />
+                              );
+                            })()}
                           </div>
                           <div>
                             <p className="font-medium text-base group-hover:text-luxury-gold transition-colors uppercase tracking-wide">{product.name}</p>
@@ -768,9 +794,23 @@ export default function Navbar() {
                               onClick={() => setIsMobileMenuOpen(false)}
                             >
                               <div className="w-10 h-10 rounded-lg overflow-hidden bg-gray-100 shrink-0">
-                                {getProductImageUrl(product) ? (
-                                  <img src={getProductImageUrl(product)} alt={product.name} className="w-full h-full object-cover" />
-                                ) : null}
+                                {(() => {
+                                  const thumbUrl = getProductImageUrl(product);
+                                  const resolvedThumb =
+                                    thumbUrl && !failedImages[thumbUrl]
+                                      ? thumbUrl
+                                      : safeDefaultImage;
+                                  return (
+                                    <img
+                                      src={resolvedThumb}
+                                      alt={product.name}
+                                      className="w-full h-full object-cover"
+                                      referrerPolicy="no-referrer"
+                                      loading="lazy"
+                                      onError={() => markImageFailed(resolvedThumb)}
+                                    />
+                                  );
+                                })()}
                               </div>
                               <p className="text-xs font-bold line-clamp-1">{product.name}</p>
                             </Link>

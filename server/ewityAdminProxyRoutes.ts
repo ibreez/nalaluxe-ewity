@@ -27,6 +27,16 @@ import {
   generateEwityConnectionCode,
   type GeneratedEwityConnectCode,
 } from './ewityConnectService.js';
+import {
+  cancelCatalogueSyncJob,
+  CatalogueSyncJobError,
+  getSyncJobStatus,
+  listSyncJobHistory,
+  previewCatalogueSync,
+  resumeCatalogueSyncJob,
+  startCatalogueSyncJob,
+} from './ewityCatalogueSyncJobService.js';
+import { DurableDispatchUnconfiguredError } from './cloudTasksDispatcher.js';
 
 export interface EwityAdminRouterDeps {
   requireAdminMiddleware?: RequestHandler;
@@ -44,6 +54,12 @@ export interface EwityAdminRouterDeps {
     actorUid: string;
     actorEmail?: string | null;
   }) => Promise<GeneratedEwityConnectCode>;
+  previewSyncJobFn?: typeof previewCatalogueSync;
+  startSyncJobFn?: typeof startCatalogueSyncJob;
+  getSyncJobFn?: typeof getSyncJobStatus;
+  listSyncJobsFn?: typeof listSyncJobHistory;
+  resumeSyncJobFn?: typeof resumeCatalogueSyncJob;
+  cancelSyncJobFn?: typeof cancelCatalogueSyncJob;
 }
 
 function sendProxyError(res: Response, err: unknown): boolean {
@@ -67,6 +83,41 @@ function sendProxyError(res: Response, err: unknown): boolean {
 function defaultSendPaymentError(res: Response, err: unknown) {
   const formatted = formatAdminFirestoreError(err);
   res.status(formatted.status).json({
+    error: redactSensitiveText(formatted.message),
+    code: formatted.code,
+  });
+}
+
+function sendSyncJobError(res: Response, err: unknown) {
+  if (err instanceof CatalogueSyncJobError) {
+    return res.status(err.status).json({
+      error: redactSensitiveText(err.message),
+      code: err.code,
+      ...(err.details || {}),
+    });
+  }
+  if (err instanceof DurableDispatchUnconfiguredError) {
+    return res.status(err.status).json({
+      error: redactSensitiveText(err.message),
+      code: err.code,
+      missingVars: err.missingVars,
+    });
+  }
+  if (err instanceof EwityConfigError) {
+    return res.status(424).json({
+      error: redactSensitiveText(err.message),
+      code: err.code,
+      missingVars: err.missingVars,
+    });
+  }
+  if (err instanceof EwityApiError) {
+    return res.status(err.status >= 400 && err.status < 600 ? err.status : 502).json({
+      error: redactSensitiveText(err.message),
+      code: err.code,
+    });
+  }
+  const formatted = formatAdminFirestoreError(err);
+  return res.status(formatted.status).json({
     error: redactSensitiveText(formatted.message),
     code: formatted.code,
   });
@@ -108,6 +159,12 @@ export function createEwityAdminRouter(deps: EwityAdminRouterDeps = {}) {
   const writeAuditLog = deps.writeAuditLogFn || defaultWriteAuditLog;
   const sendPaymentError = deps.sendPaymentErrorFn || defaultSendPaymentError;
   const generateConnectionCodeFn = deps.generateConnectionCodeFn || generateEwityConnectionCode;
+  const previewSyncJobFn = deps.previewSyncJobFn || previewCatalogueSync;
+  const startSyncJobFn = deps.startSyncJobFn || startCatalogueSyncJob;
+  const getSyncJobFn = deps.getSyncJobFn || getSyncJobStatus;
+  const listSyncJobsFn = deps.listSyncJobsFn || listSyncJobHistory;
+  const resumeSyncJobFn = deps.resumeSyncJobFn || resumeCatalogueSyncJob;
+  const cancelSyncJobFn = deps.cancelSyncJobFn || cancelCatalogueSyncJob;
 
   router.get('/integrations/ewity/status', requireAdmin, async (req: AuthenticatedRequest, res) => {
     if (isProxyModeFn()) {
@@ -501,6 +558,272 @@ export function createEwityAdminRouter(deps: EwityAdminRouterDeps = {}) {
           error: redactSensitiveText(formatted.message),
           code: formatted.code,
         });
+      }
+    }
+  );
+
+  // =========================================================================
+  // Durable, Resumable Catalogue Sync Job Routes (Admin authenticated)
+  // =========================================================================
+  router.post(
+    '/integrations/ewity/sync/preview',
+    requireAdmin,
+    async (req: AuthenticatedRequest, res) => {
+      const requestedLocationId = req.body?.locationId
+        ? String(req.body.locationId).trim()
+        : undefined;
+      if (requestedLocationId && !isValidId(requestedLocationId)) {
+        return res.status(400).json({ error: 'Invalid locationId format.' });
+      }
+      const actor = { uid: req.authUser!.uid, email: req.authUser!.email };
+
+      if (isProxyModeFn()) {
+        try {
+          const preview = await proxyClient.previewCatalogueSync(
+            { locationId: requestedLocationId },
+            actor
+          );
+          return res.json(preview);
+        } catch (err) {
+          if (sendProxyError(res, err)) return;
+          return res.status(502).json({
+            error: 'Failed to preview catalogue sync via ewity-sync.',
+            code: 'EWITY_SYNC_UNREACHABLE',
+          });
+        }
+      }
+
+      try {
+        const preview = await previewSyncJobFn({ requestedLocationId });
+        res.json(preview);
+      } catch (err) {
+        sendSyncJobError(res, err);
+      }
+    }
+  );
+
+  router.post(
+    '/integrations/ewity/sync/jobs',
+    requireAdmin,
+    async (req: AuthenticatedRequest, res) => {
+      const requestedLocationId = req.body?.locationId
+        ? String(req.body.locationId).trim()
+        : undefined;
+      if (requestedLocationId && !isValidId(requestedLocationId)) {
+        return res.status(400).json({ error: 'Invalid locationId format.' });
+      }
+      const confirmed = req.body?.confirmed === true;
+      const actor = { uid: req.authUser!.uid, email: req.authUser!.email };
+
+      if (!confirmed) {
+        return res.status(400).json({
+          error: 'Explicit administrator confirmation is required before starting a catalogue sync.',
+          code: 'CONFIRMATION_REQUIRED',
+        });
+      }
+
+      if (isProxyModeFn()) {
+        try {
+          const job = await proxyClient.startCatalogueSyncJob(
+            { locationId: requestedLocationId, confirmed: true },
+            actor
+          );
+          return res.status(202).json(job);
+        } catch (err) {
+          if (sendProxyError(res, err)) return;
+          return res.status(502).json({
+            error: 'Failed to start durable catalogue sync via ewity-sync.',
+            code: 'EWITY_SYNC_UNREACHABLE',
+          });
+        }
+      }
+
+      try {
+        const job = await startSyncJobFn({
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          locationId: requestedLocationId,
+          confirmed: true,
+        });
+        await writeAuditLog(
+          actor.uid,
+          actor.email,
+          'ewity.sync_job.started',
+          `ewity_catalogue_sync_jobs/${job.jobId}`,
+          {
+            locationId: job.locationId,
+            totalProducts: job.totalProducts,
+            totalBatches: job.totalBatches,
+            batchSize: job.batchSize,
+          }
+        );
+        res.status(202).json(job);
+      } catch (err) {
+        sendSyncJobError(res, err);
+      }
+    }
+  );
+
+  router.get(
+    '/integrations/ewity/sync/jobs',
+    requireAdmin,
+    async (req: AuthenticatedRequest, res) => {
+      const rawLimit = Number(req.query.limit || 25);
+      const limit = Number.isFinite(rawLimit)
+        ? Math.max(1, Math.min(100, Math.floor(rawLimit)))
+        : 25;
+      const actor = { uid: req.authUser!.uid, email: req.authUser!.email };
+
+      if (isProxyModeFn()) {
+        try {
+          const data = await proxyClient.listCatalogueSyncJobs(limit, actor);
+          return res.json(data);
+        } catch (err) {
+          if (sendProxyError(res, err)) return;
+          return res.status(502).json({
+            error: 'Failed to fetch catalogue sync history from ewity-sync.',
+            code: 'EWITY_SYNC_UNREACHABLE',
+          });
+        }
+      }
+
+      try {
+        const jobs = await listSyncJobsFn(limit);
+        res.json({ jobs });
+      } catch (err) {
+        sendSyncJobError(res, err);
+      }
+    }
+  );
+
+  router.get(
+    '/integrations/ewity/sync/jobs/:jobId',
+    requireAdmin,
+    async (req: AuthenticatedRequest, res) => {
+      const jobId = String(req.params.jobId || '').trim();
+      if (!isValidId(jobId)) {
+        return res.status(400).json({ error: 'Invalid jobId format.' });
+      }
+      const actor = { uid: req.authUser!.uid, email: req.authUser!.email };
+
+      if (isProxyModeFn()) {
+        try {
+          const job = await proxyClient.getCatalogueSyncJob(jobId, actor);
+          return res.json(job);
+        } catch (err) {
+          if (sendProxyError(res, err)) return;
+          return res.status(502).json({
+            error: 'Failed to fetch catalogue sync job status from ewity-sync.',
+            code: 'EWITY_SYNC_UNREACHABLE',
+          });
+        }
+      }
+
+      try {
+        const job = await getSyncJobFn(jobId, { includeFailures: true });
+        res.json(job);
+      } catch (err) {
+        sendSyncJobError(res, err);
+      }
+    }
+  );
+
+  router.post(
+    '/integrations/ewity/sync/jobs/:jobId/resume',
+    requireAdmin,
+    async (req: AuthenticatedRequest, res) => {
+      const jobId = String(req.params.jobId || '').trim();
+      if (!isValidId(jobId)) {
+        return res.status(400).json({ error: 'Invalid jobId format.' });
+      }
+      const retryFailedOnly = req.body?.retryFailedOnly === true;
+      const actor = { uid: req.authUser!.uid, email: req.authUser!.email };
+
+      if (isProxyModeFn()) {
+        try {
+          const job = await proxyClient.resumeCatalogueSyncJob(
+            jobId,
+            { retryFailedOnly },
+            actor
+          );
+          return res.status(202).json(job);
+        } catch (err) {
+          if (sendProxyError(res, err)) return;
+          return res.status(502).json({
+            error: 'Failed to resume catalogue sync job via ewity-sync.',
+            code: 'EWITY_SYNC_UNREACHABLE',
+          });
+        }
+      }
+
+      try {
+        const job = await resumeSyncJobFn({
+          jobId,
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+          retryFailedOnly,
+        });
+        await writeAuditLog(
+          actor.uid,
+          actor.email,
+          retryFailedOnly ? 'ewity.sync_job.retried_failed' : 'ewity.sync_job.resumed',
+          `ewity_catalogue_sync_jobs/${job.jobId}`,
+          {
+            locationId: job.locationId,
+            retryFailedOnly,
+            runGeneration: job.runGeneration,
+          }
+        );
+        res.status(202).json(job);
+      } catch (err) {
+        sendSyncJobError(res, err);
+      }
+    }
+  );
+
+  router.post(
+    '/integrations/ewity/sync/jobs/:jobId/cancel',
+    requireAdmin,
+    async (req: AuthenticatedRequest, res) => {
+      const jobId = String(req.params.jobId || '').trim();
+      if (!isValidId(jobId)) {
+        return res.status(400).json({ error: 'Invalid jobId format.' });
+      }
+      const actor = { uid: req.authUser!.uid, email: req.authUser!.email };
+
+      if (isProxyModeFn()) {
+        try {
+          const job = await proxyClient.cancelCatalogueSyncJob(jobId, actor);
+          return res.json(job);
+        } catch (err) {
+          if (sendProxyError(res, err)) return;
+          return res.status(502).json({
+            error: 'Failed to cancel catalogue sync job via ewity-sync.',
+            code: 'EWITY_SYNC_UNREACHABLE',
+          });
+        }
+      }
+
+      try {
+        const job = await cancelSyncJobFn({
+          jobId,
+          actorUid: actor.uid,
+          actorEmail: actor.email,
+        });
+        await writeAuditLog(
+          actor.uid,
+          actor.email,
+          'ewity.sync_job.cancelled',
+          `ewity_catalogue_sync_jobs/${job.jobId}`,
+          {
+            locationId: job.locationId,
+            status: job.status,
+            cancelRequested: job.cancelRequested,
+          }
+        );
+        res.json(job);
+      } catch (err) {
+        sendSyncJobError(res, err);
       }
     }
   );

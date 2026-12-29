@@ -261,9 +261,14 @@ export default function ProductForm() {
         images: normalizeProductImages(formData.images)
           .filter(img => img.url.trim() !== '')
           .map(img => ({
-            url: img.url,
-            color: img.color || null
+            url: img.url.trim(),
+            color: img.color || null,
+            source: 'custom' as const,
           })),
+        image: normalizeProductImages(formData.images)
+          .map(img => img.url.trim())
+          .find(Boolean) || null,
+        imageSource: 'custom' as const,
         attributes: (formData.attributes || []).map(attr => ({
           name: attr.name,
           values: attr.values.map(val => ({

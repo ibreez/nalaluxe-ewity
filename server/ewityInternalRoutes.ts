@@ -31,6 +31,17 @@ import {
   generateEwityConnectionCode,
   type GeneratedEwityConnectCode,
 } from './ewityConnectService.js';
+import {
+  cancelCatalogueSyncJob,
+  CatalogueSyncJobError,
+  getSyncJobStatus,
+  listSyncJobHistory,
+  previewCatalogueSync,
+  processCatalogueSyncBatch,
+  resumeCatalogueSyncJob,
+  startCatalogueSyncJob,
+} from './ewityCatalogueSyncJobService.js';
+import { DurableDispatchUnconfiguredError } from './cloudTasksDispatcher.js';
 
 export interface EwityInternalRouterDeps {
   authDeps?: EwitySyncAuthDeps;
@@ -79,6 +90,13 @@ export interface EwityInternalRouterDeps {
     actorUid: string;
     actorEmail?: string | null;
   }) => Promise<GeneratedEwityConnectCode>;
+  previewSyncJobFn?: typeof previewCatalogueSync;
+  startSyncJobFn?: typeof startCatalogueSyncJob;
+  getSyncJobFn?: typeof getSyncJobStatus;
+  listSyncJobsFn?: typeof listSyncJobHistory;
+  resumeSyncJobFn?: typeof resumeCatalogueSyncJob;
+  cancelSyncJobFn?: typeof cancelCatalogueSyncJob;
+  runSyncBatchFn?: typeof processCatalogueSyncBatch;
 }
 
 function sendInternalPaymentError(res: Response, err: unknown) {
@@ -92,6 +110,41 @@ function sendInternalPaymentError(res: Response, err: unknown) {
       error: redactSensitiveText(err.message),
       code: err.code,
       ...(err instanceof PaymentConfigError ? { missingVars: err.missingVars } : {}),
+    });
+  }
+  const formatted = formatAdminFirestoreError(err);
+  return res.status(formatted.status).json({
+    error: redactSensitiveText(formatted.message),
+    code: formatted.code,
+  });
+}
+
+function sendInternalSyncJobError(res: Response, err: unknown) {
+  if (err instanceof CatalogueSyncJobError) {
+    return res.status(err.status).json({
+      error: redactSensitiveText(err.message),
+      code: err.code,
+      ...(err.details || {}),
+    });
+  }
+  if (err instanceof DurableDispatchUnconfiguredError) {
+    return res.status(err.status).json({
+      error: redactSensitiveText(err.message),
+      code: err.code,
+      missingVars: err.missingVars,
+    });
+  }
+  if (err instanceof EwityConfigError) {
+    return res.status(424).json({
+      error: redactSensitiveText(err.message),
+      code: err.code,
+      missingVars: err.missingVars,
+    });
+  }
+  if (err instanceof EwityApiError) {
+    return res.status(err.status >= 400 && err.status < 600 ? err.status : 502).json({
+      error: redactSensitiveText(err.message),
+      code: err.code,
     });
   }
   const formatted = formatAdminFirestoreError(err);
@@ -184,6 +237,13 @@ export function createEwityInternalRouter(deps: EwityInternalRouterDeps = {}) {
       >);
   const writeAuditLogFn = deps.writeAuditLogFn || defaultWriteAuditLog;
   const generateConnectionCodeFn = deps.generateConnectionCodeFn || generateEwityConnectionCode;
+  const previewSyncJobFn = deps.previewSyncJobFn || previewCatalogueSync;
+  const startSyncJobFn = deps.startSyncJobFn || startCatalogueSyncJob;
+  const getSyncJobFn = deps.getSyncJobFn || getSyncJobStatus;
+  const listSyncJobsFn = deps.listSyncJobsFn || listSyncJobHistory;
+  const resumeSyncJobFn = deps.resumeSyncJobFn || resumeCatalogueSyncJob;
+  const cancelSyncJobFn = deps.cancelSyncJobFn || cancelCatalogueSyncJob;
+  const runSyncBatchFn = deps.runSyncBatchFn || processCatalogueSyncBatch;
 
   router.use(requireCaller);
 
@@ -455,6 +515,172 @@ export function createEwityInternalRouter(deps: EwityInternalRouterDeps = {}) {
         error: redactSensitiveText(formatted.message),
         code: formatted.code,
       });
+    }
+  });
+
+  // =========================================================================
+  // Durable, Resumable Catalogue Sync Job Endpoints (OIDC caller authenticated)
+  // =========================================================================
+  router.post('/catalogue-sync/preview', async (req: ServiceAuthenticatedRequest, res) => {
+    const requestedLocationId = req.body?.locationId
+      ? String(req.body.locationId).trim()
+      : undefined;
+    if (requestedLocationId && !isValidId(requestedLocationId)) {
+      return res.status(400).json({ error: 'Invalid locationId format.' });
+    }
+    try {
+      const preview = await previewSyncJobFn({ requestedLocationId });
+      res.json(preview);
+    } catch (err) {
+      sendInternalSyncJobError(res, err);
+    }
+  });
+
+  router.post('/catalogue-sync/jobs', async (req: ServiceAuthenticatedRequest, res) => {
+    const actor = req.ewityActor!;
+    const requestedLocationId = req.body?.locationId
+      ? String(req.body.locationId).trim()
+      : undefined;
+    if (requestedLocationId && !isValidId(requestedLocationId)) {
+      return res.status(400).json({ error: 'Invalid locationId format.' });
+    }
+    const confirmed = req.body?.confirmed === true;
+    try {
+      const job = await startSyncJobFn({
+        actorUid: actor.uid,
+        actorEmail: actor.email,
+        locationId: requestedLocationId,
+        confirmed,
+      });
+      await writeAuditLogFn(
+        actor.uid,
+        actor.email,
+        'ewity.sync_job.started',
+        `ewity_catalogue_sync_jobs/${job.jobId}`,
+        {
+          locationId: job.locationId,
+          totalProducts: job.totalProducts,
+          totalBatches: job.totalBatches,
+          batchSize: job.batchSize,
+        }
+      );
+      res.status(202).json(job);
+    } catch (err) {
+      sendInternalSyncJobError(res, err);
+    }
+  });
+
+  router.get('/catalogue-sync/jobs', async (req, res) => {
+    const rawLimit = Number(req.query.limit || 25);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(100, Math.floor(rawLimit))) : 25;
+    try {
+      const jobs = await listSyncJobsFn(limit);
+      res.json({ jobs });
+    } catch (err) {
+      sendInternalSyncJobError(res, err);
+    }
+  });
+
+  router.get('/catalogue-sync/jobs/:jobId', async (req, res) => {
+    const jobId = String(req.params.jobId || '').trim();
+    if (!isValidId(jobId)) {
+      return res.status(400).json({ error: 'Invalid jobId format.' });
+    }
+    try {
+      const job = await getSyncJobFn(jobId, { includeFailures: true });
+      res.json(job);
+    } catch (err) {
+      sendInternalSyncJobError(res, err);
+    }
+  });
+
+  router.post('/catalogue-sync/jobs/:jobId/resume', async (req: ServiceAuthenticatedRequest, res) => {
+    const jobId = String(req.params.jobId || '').trim();
+    if (!isValidId(jobId)) {
+      return res.status(400).json({ error: 'Invalid jobId format.' });
+    }
+    const actor = req.ewityActor!;
+    const retryFailedOnly = req.body?.retryFailedOnly === true;
+    try {
+      const job = await resumeSyncJobFn({
+        jobId,
+        actorUid: actor.uid,
+        actorEmail: actor.email,
+        retryFailedOnly,
+      });
+      await writeAuditLogFn(
+        actor.uid,
+        actor.email,
+        retryFailedOnly ? 'ewity.sync_job.retried_failed' : 'ewity.sync_job.resumed',
+        `ewity_catalogue_sync_jobs/${job.jobId}`,
+        {
+          locationId: job.locationId,
+          retryFailedOnly,
+          runGeneration: job.runGeneration,
+        }
+      );
+      res.status(202).json(job);
+    } catch (err) {
+      sendInternalSyncJobError(res, err);
+    }
+  });
+
+  router.post('/catalogue-sync/jobs/:jobId/cancel', async (req: ServiceAuthenticatedRequest, res) => {
+    const jobId = String(req.params.jobId || '').trim();
+    if (!isValidId(jobId)) {
+      return res.status(400).json({ error: 'Invalid jobId format.' });
+    }
+    const actor = req.ewityActor!;
+    try {
+      const job = await cancelSyncJobFn({
+        jobId,
+        actorUid: actor.uid,
+        actorEmail: actor.email,
+      });
+      await writeAuditLogFn(
+        actor.uid,
+        actor.email,
+        'ewity.sync_job.cancelled',
+        `ewity_catalogue_sync_jobs/${job.jobId}`,
+        {
+          locationId: job.locationId,
+          status: job.status,
+          cancelRequested: job.cancelRequested,
+        }
+      );
+      res.json(job);
+    } catch (err) {
+      sendInternalSyncJobError(res, err);
+    }
+  });
+
+  // Cloud Tasks OIDC worker target for durable batch execution
+  router.post('/catalogue-sync/jobs/:jobId/run-batch', async (req, res) => {
+    const jobId = String(req.params.jobId || '').trim();
+    if (!isValidId(jobId)) {
+      return res.status(400).json({ error: 'Invalid jobId format.' });
+    }
+    const batchIndex =
+      typeof req.body?.batchIndex === 'number' && Number.isInteger(req.body.batchIndex)
+        ? req.body.batchIndex
+        : undefined;
+    const retryFailedOnly = req.body?.retryFailedOnly === true;
+    const reconcileOnly = req.body?.reconcileOnly === true;
+    const runGeneration =
+      typeof req.body?.runGeneration === 'number' && Number.isInteger(req.body.runGeneration)
+        ? req.body.runGeneration
+        : undefined;
+    try {
+      const result = await runSyncBatchFn({
+        jobId,
+        batchIndex,
+        retryFailedOnly,
+        reconcileOnly,
+        runGeneration,
+      });
+      res.status(200).json(result);
+    } catch (err) {
+      sendInternalSyncJobError(res, err);
     }
   });
 

@@ -1,10 +1,14 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { motion } from 'motion/react';
 import { Link } from 'react-router-dom';
 import { ArrowRight, Tag } from 'lucide-react';
 
 import { Product } from '../../types';
 import { getProductImageUrl } from '../../utils/productUtils';
+import {
+  FALLBACK_DEFAULT_PRODUCT_IMAGE,
+  useStorefrontSettings,
+} from '../../context/StorefrontSettingsContext';
 
 interface OnSaleItem {
   id: string;
@@ -16,6 +20,16 @@ interface OnSaleSectionProps {
 }
 
 export default function OnSaleSection({ items }: OnSaleSectionProps) {
+  const { defaultProductImageUrl } = useStorefrontSettings();
+  const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
+  const safeDefaultImage =
+    defaultProductImageUrl && !failedImages[defaultProductImageUrl]
+      ? defaultProductImageUrl
+      : FALLBACK_DEFAULT_PRODUCT_IMAGE;
+  const markFailed = (url: string) => {
+    if (!url || url === FALLBACK_DEFAULT_PRODUCT_IMAGE) return;
+    setFailedImages((prev) => (prev[url] ? prev : { ...prev, [url]: true }));
+  };
   if (items.length === 0) return null;
 
   return (
@@ -54,24 +68,42 @@ export default function OnSaleSection({ items }: OnSaleSectionProps) {
           >
             <Link to={`/product/${item.product.id}`}>
               <div className="relative aspect-[4/5] overflow-hidden rounded-xl sm:rounded-2xl bg-white/5 mb-4 sm:mb-6">
-                {getProductImageUrl(item.product) ? (
-                  <img 
-                    src={getProductImageUrl(item.product)} 
-                    alt={item.product.name}
-                    className={`w-full h-full object-cover transition-all duration-1000 ${getProductImageUrl(item.product, 1) ? 'group-hover:opacity-0 group-hover:scale-110' : 'group-hover:scale-110 opacity-90 group-hover:opacity-100'}`}
-                    referrerPolicy="no-referrer"
-                    loading="lazy"
-                  />
-                ) : null}
-                {getProductImageUrl(item.product, 1) ? (
-                  <img 
-                    src={getProductImageUrl(item.product, 1)} 
-                    alt={item.product.name}
-                    className="absolute inset-0 w-full h-full object-cover opacity-0 group-hover:opacity-100 transition-all duration-1000 scale-110 group-hover:scale-100"
-                    referrerPolicy="no-referrer"
-                    loading="lazy"
-                  />
-                ) : null}
+                {(() => {
+                  const primaryCandidate = getProductImageUrl(item.product);
+                  const secondaryCandidate = getProductImageUrl(item.product, 1);
+                  const primaryUrl =
+                    primaryCandidate && !failedImages[primaryCandidate]
+                      ? primaryCandidate
+                      : safeDefaultImage;
+                  const secondaryUrl =
+                    secondaryCandidate &&
+                    secondaryCandidate !== primaryUrl &&
+                    !failedImages[secondaryCandidate]
+                      ? secondaryCandidate
+                      : '';
+                  return (
+                    <>
+                      <img
+                        src={primaryUrl}
+                        alt={item.product.name}
+                        className={`w-full h-full object-cover transition-all duration-1000 ${secondaryUrl ? 'group-hover:opacity-0 group-hover:scale-110' : 'group-hover:scale-110 opacity-90 group-hover:opacity-100'}`}
+                        referrerPolicy="no-referrer"
+                        loading="lazy"
+                        onError={() => markFailed(primaryUrl)}
+                      />
+                      {secondaryUrl ? (
+                        <img
+                          src={secondaryUrl}
+                          alt={item.product.name}
+                          className="absolute inset-0 w-full h-full object-cover opacity-0 group-hover:opacity-100 transition-all duration-1000 scale-110 group-hover:scale-100"
+                          referrerPolicy="no-referrer"
+                          loading="lazy"
+                          onError={() => markFailed(secondaryUrl)}
+                        />
+                      ) : null}
+                    </>
+                  );
+                })()}
                 <div className="absolute top-3 left-3 sm:top-4 sm:left-4 z-10">
                   <span className="text-[7px] sm:text-[8px] font-montserrat font-medium uppercase tracking-[0.3em] text-red-500 border border-white/30 px-2 py-0.5 rounded-full bg-white/60 backdrop-blur-lg shadow-sm">
                     {Math.round((1 - (item.product.salePrice || 0) / item.product.price) * 100)}% Off
