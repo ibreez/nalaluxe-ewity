@@ -44,7 +44,11 @@ import { createServerOrder } from './server/orderService.js';
 import { validateCartAuthoritative } from './server/ewityOrderService.js';
 import { createEwityAdminRouter } from './server/ewityAdminProxyRoutes.js';
 import { createEwityInternalRouter } from './server/ewityInternalRoutes.js';
-import { getEwitySyncServiceUrl, isEwityProxyMode } from './server/ewitySyncProxyClient.js';
+import {
+  getEwitySyncServiceUrl,
+  isEwityProxyMode,
+  redactSensitiveText,
+} from './server/ewitySyncProxyClient.js';
 import {
   getEwityConnectResponse,
   verifyAndConsumeEwityConnectionCode,
@@ -994,7 +998,54 @@ async function startServer() {
       }
     } catch (err) {
       const formatted = formatAdminFirestoreError(err);
-      res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
+      const errObj =
+        err && typeof err === 'object'
+          ? (err as { code?: unknown; name?: unknown })
+          : null;
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      const rawStack =
+        err instanceof Error && typeof err.stack === 'string' ? err.stack : undefined;
+      const eventHeader = req.header('X-Ewity-Event');
+      const safeEventType =
+        typeof eventHeader === 'string' && eventHeader.trim()
+          ? eventHeader
+              .trim()
+              .replace(/[^a-zA-Z0-9._-]/g, '_')
+              .slice(0, 120)
+          : null;
+
+      console.error(
+        JSON.stringify({
+          severity: 'ERROR',
+          tag: 'EwityWebhook',
+          stage: 'claim_webhook',
+          httpStatus: formatted.status,
+          responseCode: formatted.code,
+          errName:
+            err instanceof Error
+              ? err.name
+              : typeof errObj?.name === 'string'
+                ? errObj.name
+                : 'UnknownError',
+          errCode:
+            typeof errObj?.code === 'string' || typeof errObj?.code === 'number'
+              ? errObj.code
+              : null,
+          errMessage: redactSensitiveText(rawMessage).slice(0, 2000),
+          errStack: rawStack ? redactSensitiveText(rawStack).slice(0, 4000) : null,
+          eventType: safeEventType,
+          hasDeliveryId: Boolean(req.header('X-Ewity-Delivery')?.trim()),
+          hasRawBody: true,
+          rawBodyLength: rawBody.length,
+          isArrayBody: Array.isArray(req.body),
+        })
+      );
+
+      const publicMessage =
+        formatted.status === 500
+          ? 'Internal error while processing webhook.'
+          : formatted.message;
+      res.status(formatted.status).json({ error: publicMessage, code: formatted.code });
     }
   });
 

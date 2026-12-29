@@ -331,7 +331,7 @@ function summarizeWebhookPayload(payload: Record<string, unknown>) {
       data.order_number ?? data.order_ref ?? data.ref ?? data.number ?? orderObj?.order_number ?? null,
     status: data.status ?? data.new_status ?? orderObj?.status ?? null,
     bill_id: data.bill_id ?? (data.bill as Record<string, unknown> | undefined)?.id ?? null,
-    item_count: Array.isArray(data.items) ? data.items.length : undefined,
+    item_count: Array.isArray(data.items) ? data.items.length : null,
   };
 }
 

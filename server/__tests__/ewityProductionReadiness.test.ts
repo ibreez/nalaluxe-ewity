@@ -81,7 +81,34 @@ function applyFieldValue(existing: unknown, incoming: unknown): unknown {
   return incoming;
 }
 
+function assertNoUndefinedFirestoreValues(value: unknown, fieldPath: string = ''): void {
+  if (value === undefined) {
+    throw new Error(
+      `Value for argument "data" is not a valid Firestore document. Cannot use "undefined" as a Firestore value (found in field "${fieldPath}").`
+    );
+  }
+  if (value === null || typeof value !== 'object') {
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i += 1) {
+      assertNoUndefinedFirestoreValues(value[i], `${fieldPath}[${i}]`);
+    }
+    return;
+  }
+  const proto = Object.getPrototypeOf(value);
+  // Only traverse plain objects so FieldValue transforms, Date, Buffer, etc. pass through.
+  if (proto !== Object.prototype && proto !== null) {
+    return;
+  }
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    const nextPath = fieldPath ? `${fieldPath}.${key}` : key;
+    assertNoUndefinedFirestoreValues(entry, nextPath);
+  }
+}
+
 function mergeDocData(base: DocData, patch: DocData, merge: boolean): DocData {
+  assertNoUndefinedFirestoreValues(patch);
   const out: DocData = merge ? { ...base } : {};
   for (const [key, val] of Object.entries(patch)) {
     out[key] = applyFieldValue(base[key], val);
@@ -1815,6 +1842,87 @@ test('Already-processed webhook delivery cannot be replayed', async () => {
   const replay = await claimEwityWebhook(rawBody, payload, { eventType: 'order.status_changed', deliveryId: 'evt_replay_1' }, { db: db as never, nowFn: () => 1_500 });
   assert.equal(replay.proceed, false);
   assert.equal(replay.duplicate, true);
+});
+
+test('Fake Firestore rejects undefined document properties like real Firestore', async () => {
+  const db = createFakeFirestore();
+  await assert.rejects(
+    () =>
+      db.collection('webhook_events').doc('undef_direct').set({
+        payloadSummary: { item_count: undefined },
+      }),
+    /Cannot use "undefined" as a Firestore value.*payloadSummary\.item_count/
+  );
+  await assert.rejects(
+    () =>
+      db.runTransaction(async (tx) => {
+        tx.set(db.collection('webhook_events').doc('undef_tx'), {
+          payloadSummary: { item_count: undefined },
+        });
+      }),
+    /Cannot use "undefined" as a Firestore value.*payloadSummary\.item_count/
+  );
+});
+
+test('Webhook events without data.items persist cleanly with item_count null and preserve duplicate handling', async () => {
+  const db = createFakeFirestore();
+  const cases: Array<{ deliveryId: string; eventType: string; payload: Record<string, unknown> }> = [
+    {
+      deliveryId: 'evt_no_items_order',
+      eventType: 'order.status_changed',
+      payload: {
+        event: 'order.status_changed',
+        id: 'evt_no_items_order',
+        data: { order_id: 'ord_123', status: 'accepted' },
+      },
+    },
+    {
+      deliveryId: 'evt_no_items_store',
+      eventType: 'store.turned_on',
+      payload: {
+        event: 'store.turned_on',
+        id: 'evt_no_items_store',
+        data: { online_location_id: '2334' },
+      },
+    },
+    {
+      deliveryId: 'evt_no_items_catalogue_variants',
+      eventType: 'catalogue.updated',
+      payload: {
+        event: 'catalogue.updated',
+        id: 'evt_no_items_catalogue_variants',
+        data: { online_location_id: '2334', variant_ids: ['var_1', 'var_2'] },
+      },
+    },
+  ];
+
+  for (const tc of cases) {
+    const rawBody = Buffer.from(JSON.stringify(tc.payload), 'utf8');
+    const first = await claimEwityWebhook(
+      rawBody,
+      tc.payload,
+      { eventType: tc.eventType, deliveryId: tc.deliveryId },
+      { db: db as never, nowFn: () => 2_000 }
+    );
+    assert.equal(first.proceed, true);
+    assert.equal(first.duplicate, false);
+
+    const saved = db.store.get(`webhook_events/${first.eventDocId}`) as
+      | { payloadSummary?: Record<string, unknown> }
+      | undefined;
+    assert.ok(saved?.payloadSummary, `Expected persisted payloadSummary for ${tc.eventType}`);
+    assert.equal(saved.payloadSummary.item_count, null);
+    assert.notEqual(saved.payloadSummary.item_count, undefined);
+
+    const duplicate = await claimEwityWebhook(
+      rawBody,
+      tc.payload,
+      { eventType: tc.eventType, deliveryId: tc.deliveryId },
+      { db: db as never, nowFn: () => 2_500 }
+    );
+    assert.equal(duplicate.proceed, false);
+    assert.equal(duplicate.duplicate, true);
+  }
 });
 
 // ---------------------------------------------------------------------------
