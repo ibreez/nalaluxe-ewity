@@ -82,6 +82,12 @@ import {
 import { getDatabaseIntegrityReport } from './server/db/integrityService.js';
 import { runPendingMigrations } from './server/db/migrations.js';
 import { getAdminOverview, getAdminUsersWithSummaries } from './server/adminOverviewService.js';
+import {
+  countEwitySyncedProducts,
+  deleteAllEwitySyncedProducts,
+  EWITY_PRODUCT_DELETE_BATCH_SIZE,
+  EWITY_SYNC_SOURCE,
+} from './server/adminProductsService.js';
 
 dotenv.config();
 
@@ -1610,6 +1616,208 @@ async function startServer() {
       res.status(formatted.status).json({ error: formatted.message, code: formatted.code });
     }
   });
+
+  // =========================================================================
+  // 12. Admin Bulk Deletion — Ewity-Synced Products Only (syncSource == 'ewity')
+  // =========================================================================
+  app.get(
+    '/api/admin/products/ewity-delete-preview',
+    requireAdmin,
+    async (_req, res) => {
+      try {
+        const count = await countEwitySyncedProducts(adminDb);
+        res.json({ count });
+      } catch (err) {
+        const formatted = formatAdminFirestoreError(err);
+        const errObj =
+          err && typeof err === 'object'
+            ? (err as { code?: unknown; name?: unknown })
+            : null;
+        const rawMessage = err instanceof Error ? err.message : String(err);
+        const rawStack =
+          err instanceof Error && typeof err.stack === 'string' ? err.stack : undefined;
+        console.error(
+          JSON.stringify({
+            severity: 'ERROR',
+            tag: 'AdminProducts',
+            stage: 'ewity_delete_preview',
+            httpStatus: formatted.status,
+            responseCode: formatted.code,
+            errName:
+              err instanceof Error
+                ? err.name
+                : typeof errObj?.name === 'string'
+                  ? errObj.name
+                  : 'UnknownError',
+            errCode:
+              typeof errObj?.code === 'string' || typeof errObj?.code === 'number'
+                ? errObj.code
+                : null,
+            errMessage: redactSensitiveText(rawMessage).slice(0, 2000),
+            errStack: rawStack ? redactSensitiveText(rawStack).slice(0, 4000) : null,
+          })
+        );
+        const publicMessage =
+          formatted.status === 500
+            ? 'Failed to count Ewity-synced products.'
+            : formatted.message;
+        res.status(formatted.status).json({ error: publicMessage, code: formatted.code });
+      }
+    }
+  );
+
+  app.delete(
+    '/api/admin/products/ewity-synced',
+    requireAdmin,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        // Server independently enforces syncSource == 'ewity'; never trust client IDs, counts, or filters.
+        const result = await deleteAllEwitySyncedProducts({
+          db: adminDb,
+          batchSize: EWITY_PRODUCT_DELETE_BATCH_SIZE,
+        });
+
+        if (!result.success) {
+          const err = result.error;
+          const formatted = formatAdminFirestoreError(err);
+          const errObj =
+            err && typeof err === 'object'
+              ? (err as { code?: unknown; name?: unknown })
+              : null;
+          const rawMessage = err instanceof Error ? err.message : String(err);
+          const rawStack =
+            err instanceof Error && typeof err.stack === 'string' ? err.stack : undefined;
+          console.error(
+            JSON.stringify({
+              severity: 'ERROR',
+              tag: 'AdminProducts',
+              stage: 'ewity_bulk_delete_products',
+              httpStatus: formatted.status,
+              responseCode: formatted.code,
+              deletedCount: result.deletedCount,
+              totalMatched: result.totalMatched,
+              failedCount: result.failedCount,
+              batchesCommitted: result.batchesCommitted,
+              errName:
+                err instanceof Error
+                  ? err.name
+                  : typeof errObj?.name === 'string'
+                    ? errObj.name
+                    : 'UnknownError',
+              errCode:
+                typeof errObj?.code === 'string' || typeof errObj?.code === 'number'
+                  ? errObj.code
+                  : null,
+              errMessage: redactSensitiveText(rawMessage).slice(0, 2000),
+              errStack: rawStack ? redactSensitiveText(rawStack).slice(0, 4000) : null,
+            })
+          );
+
+          if (result.deletedCount > 0) {
+            await writeAuditLog(
+              req.authUser!.uid,
+              req.authUser!.email,
+              'products.ewity_bulk_deleted',
+              'products',
+              {
+                deletedCount: result.deletedCount,
+                totalMatched: result.totalMatched,
+                failedCount: result.failedCount,
+                batchesCommitted: result.batchesCommitted,
+                partialFailure: true,
+                syncSource: EWITY_SYNC_SOURCE,
+              }
+            );
+          }
+
+          const publicMessage =
+            formatted.status === 503
+              ? formatted.message
+              : result.deletedCount > 0
+                ? `Bulk deletion stopped after deleting ${result.deletedCount} of ${result.totalMatched} Ewity-synced products. ${result.failedCount} could not be deleted.`
+                : 'Failed to delete Ewity-synced products.';
+
+          return res.status(formatted.status).json({
+            success: false,
+            deletedCount: result.deletedCount,
+            totalMatched: result.totalMatched,
+            failedCount: result.failedCount,
+            batchesCommitted: result.batchesCommitted,
+            partialFailure: result.deletedCount > 0,
+            error: publicMessage,
+            code: formatted.code,
+          });
+        }
+
+        await writeAuditLog(
+          req.authUser!.uid,
+          req.authUser!.email,
+          'products.ewity_bulk_deleted',
+          'products',
+          {
+            deletedCount: result.deletedCount,
+            totalMatched: result.totalMatched,
+            batchesCommitted: result.batchesCommitted,
+            partialFailure: false,
+            syncSource: EWITY_SYNC_SOURCE,
+          }
+        );
+
+        res.json({
+          success: true,
+          deletedCount: result.deletedCount,
+          totalMatched: result.totalMatched,
+          failedCount: 0,
+          batchesCommitted: result.batchesCommitted,
+          syncSource: EWITY_SYNC_SOURCE,
+        });
+      } catch (err) {
+        const formatted = formatAdminFirestoreError(err);
+        const errObj =
+          err && typeof err === 'object'
+            ? (err as { code?: unknown; name?: unknown })
+            : null;
+        const rawMessage = err instanceof Error ? err.message : String(err);
+        const rawStack =
+          err instanceof Error && typeof err.stack === 'string' ? err.stack : undefined;
+        console.error(
+          JSON.stringify({
+            severity: 'ERROR',
+            tag: 'AdminProducts',
+            stage: 'ewity_bulk_delete_query',
+            httpStatus: formatted.status,
+            responseCode: formatted.code,
+            errName:
+              err instanceof Error
+                ? err.name
+                : typeof errObj?.name === 'string'
+                  ? errObj.name
+                  : 'UnknownError',
+            errCode:
+              typeof errObj?.code === 'string' || typeof errObj?.code === 'number'
+                ? errObj.code
+                : null,
+            errMessage: redactSensitiveText(rawMessage).slice(0, 2000),
+            errStack: rawStack ? redactSensitiveText(rawStack).slice(0, 4000) : null,
+          })
+        );
+        const publicMessage =
+          formatted.status === 500
+            ? 'Failed to delete Ewity-synced products.'
+            : formatted.message;
+        res.status(formatted.status).json({
+          success: false,
+          deletedCount: 0,
+          totalMatched: 0,
+          failedCount: 0,
+          batchesCommitted: 0,
+          partialFailure: false,
+          error: publicMessage,
+          code: formatted.code,
+        });
+      }
+    }
+  );
 
   // Return JSON 404 for unknown API routes (never fall back to SPA HTML)
   app.use('/api', (_req, res) => {

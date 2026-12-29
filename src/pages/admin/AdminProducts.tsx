@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { collection, deleteDoc, doc, onSnapshot, setDoc } from 'firebase/firestore';
-import { AlertCircle, AlertTriangle, Edit2, Package, Plus, Search, Trash2, X } from 'lucide-react';
+import { AlertCircle, AlertTriangle, Edit2, Loader2, Package, Plus, Search, Trash2, X } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { db } from '../../firebase';
 import { handleFirestoreError, OperationType } from '../../utils/firestoreUtils';
+import { authFetch } from '../../utils/apiClient';
 import { Category, Product } from '../../types';
 import { getProductImageUrl } from '../../utils/productUtils';
 import Pagination from '../../components/admin/Pagination';
@@ -28,6 +29,12 @@ export default function AdminProducts() {
   const [updatingStock, setUpdatingStock] = useState<string | null>(null);
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
   const [isDeleting, setIsDeleting] = useState(false);
+  const [ewityDeleteModalOpen, setEwityDeleteModalOpen] = useState(false);
+  const [ewityPreviewLoading, setEwityPreviewLoading] = useState(false);
+  const [ewityPreviewCount, setEwityPreviewCount] = useState<number | null>(null);
+  const [ewityPreviewError, setEwityPreviewError] = useState<string | null>(null);
+  const [isBulkDeletingEwity, setIsBulkDeletingEwity] = useState(false);
+  const [ewityDeleteError, setEwityDeleteError] = useState<string | null>(null);
   const [banner, setBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   useEffect(() => {
@@ -91,13 +98,16 @@ export default function AdminProducts() {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && deleteConfirmId && !isDeleting) {
+      if (e.key !== 'Escape') return;
+      if (deleteConfirmId && !isDeleting) {
         setDeleteConfirmId(null);
+      } else if (ewityDeleteModalOpen && !isBulkDeletingEwity) {
+        setEwityDeleteModalOpen(false);
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [deleteConfirmId, isDeleting]);
+  }, [deleteConfirmId, isDeleting, ewityDeleteModalOpen, isBulkDeletingEwity]);
 
   const handleStockUpdate = async (id: string, newStock: number) => {
     if (!Number.isFinite(newStock) || newStock < 0) return;
@@ -131,6 +141,95 @@ export default function AdminProducts() {
       });
     } finally {
       setIsDeleting(false);
+    }
+  };
+
+  const fetchEwityDeletePreview = async () => {
+    setEwityPreviewLoading(true);
+    setEwityPreviewError(null);
+    setEwityDeleteError(null);
+    setEwityPreviewCount(null);
+    try {
+      const res = await authFetch('/api/admin/products/ewity-delete-preview');
+      const data = await res.json().catch(() => null);
+      if (!res.ok) {
+        throw new Error(
+          typeof data?.error === 'string'
+            ? data.error
+            : `Failed to preview Ewity-synced products (HTTP ${res.status}).`
+        );
+      }
+      const count = typeof data?.count === 'number' && Number.isFinite(data.count) ? data.count : 0;
+      setEwityPreviewCount(Math.max(0, Math.floor(count)));
+    } catch (error) {
+      setEwityPreviewError(
+        error instanceof Error ? error.message : 'Failed to preview Ewity-synced products.'
+      );
+    } finally {
+      setEwityPreviewLoading(false);
+    }
+  };
+
+  const handleOpenEwityDeleteModal = () => {
+    setBanner(null);
+    setEwityDeleteModalOpen(true);
+    void fetchEwityDeletePreview();
+  };
+
+  const handleConfirmEwityBulkDelete = async () => {
+    if (isBulkDeletingEwity || ewityPreviewLoading || !ewityPreviewCount || ewityPreviewCount <= 0) {
+      return;
+    }
+    setIsBulkDeletingEwity(true);
+    setEwityDeleteError(null);
+    setBanner(null);
+    try {
+      const res = await authFetch('/api/admin/products/ewity-synced', {
+        method: 'DELETE',
+      });
+      const data = await res.json().catch(() => null);
+      const deletedCount =
+        typeof data?.deletedCount === 'number' && Number.isFinite(data.deletedCount)
+          ? data.deletedCount
+          : 0;
+      const totalMatched =
+        typeof data?.totalMatched === 'number' && Number.isFinite(data.totalMatched)
+          ? data.totalMatched
+          : null;
+      const failedCount =
+        typeof data?.failedCount === 'number' && Number.isFinite(data.failedCount)
+          ? data.failedCount
+          : null;
+
+      if (!res.ok || data?.success === false) {
+        const message =
+          typeof data?.error === 'string'
+            ? data.error
+            : deletedCount > 0 && totalMatched !== null
+              ? `Deleted ${deletedCount.toLocaleString()} of ${totalMatched.toLocaleString()} Ewity-synced products before a failure occurred.`
+              : `Failed to delete Ewity-synced products (HTTP ${res.status}).`;
+        setEwityDeleteError(message);
+        if (deletedCount > 0 && failedCount !== null) {
+          setEwityPreviewCount(Math.max(0, failedCount));
+        }
+        setBanner({ type: 'error', text: message });
+        return;
+      }
+
+      setEwityDeleteModalOpen(false);
+      setEwityPreviewCount(null);
+      setEwityDeleteError(null);
+      setBanner({
+        type: 'success',
+        text: `Deleted ${deletedCount.toLocaleString()} Ewity-synced ${deletedCount === 1 ? 'product' : 'products'}. Manual products, categories, orders, and payments remain untouched.`,
+      });
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : 'Failed to delete Ewity-synced products.';
+      setEwityDeleteError(message);
+      setBanner({ type: 'error', text: message });
+    } finally {
+      setIsBulkDeletingEwity(false);
     }
   };
 
@@ -188,13 +287,23 @@ export default function AdminProducts() {
             Manage your catalog, pricing, and inventory levels.
           </p>
         </div>
-        <Link
-          to="/admin/products/add"
-          className="bg-zinc-900 text-white px-6 py-3 rounded-2xl text-sm font-bold inline-flex items-center justify-center gap-2 hover:bg-zinc-800 transition-colors self-start sm:self-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-900/30"
-        >
-          <Plus size={18} />
-          <span>Add Product</span>
-        </Link>
+        <div className="flex flex-wrap items-center gap-3 self-start sm:self-auto">
+          <button
+            type="button"
+            onClick={handleOpenEwityDeleteModal}
+            className="bg-red-50 border border-red-200 text-red-700 px-5 py-3 rounded-2xl text-sm font-bold inline-flex items-center justify-center gap-2 hover:bg-red-100 hover:border-red-300 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500/30"
+          >
+            <Trash2 size={16} />
+            <span>Delete Ewity Products</span>
+          </button>
+          <Link
+            to="/admin/products/add"
+            className="bg-zinc-900 text-white px-6 py-3 rounded-2xl text-sm font-bold inline-flex items-center justify-center gap-2 hover:bg-zinc-800 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-900/30"
+          >
+            <Plus size={18} />
+            <span>Add Product</span>
+          </Link>
+        </div>
       </div>
 
       {banner && (
@@ -536,6 +645,173 @@ export default function AdminProducts() {
                   Cancel
                 </button>
               </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
+      {/* Bulk Delete Ewity-Synced Products Modal */}
+      <AnimatePresence>
+        {ewityDeleteModalOpen && (
+          <div
+            className="fixed inset-0 z-[100] flex items-center justify-center p-4"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="bulk-delete-ewity-title"
+          >
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => !isBulkDeletingEwity && setEwityDeleteModalOpen(false)}
+              className="absolute inset-0 bg-zinc-900/40 backdrop-blur-sm"
+            />
+            <motion.div
+              initial={{ opacity: 0, scale: 0.96, y: 16 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 16 }}
+              className="relative bg-white rounded-[32px] p-8 max-w-lg w-full shadow-2xl border border-zinc-200 max-h-[90vh] overflow-y-auto"
+            >
+              <div className="flex items-center justify-center w-16 h-16 bg-red-50 text-red-600 rounded-2xl mb-5 mx-auto">
+                <AlertTriangle size={32} />
+              </div>
+              <h2
+                id="bulk-delete-ewity-title"
+                className="text-xl font-bold text-center text-zinc-900 mb-2"
+              >
+                Delete Ewity-Synced Products?
+              </h2>
+
+              {ewityPreviewLoading ? (
+                <div className="py-8 flex flex-col items-center justify-center gap-3 text-zinc-500 text-sm">
+                  <Loader2 size={24} className="animate-spin text-zinc-600" />
+                  <span>Counting Ewity-synced products in Firestore...</span>
+                </div>
+              ) : ewityPreviewError ? (
+                <div className="space-y-5 mt-4">
+                  <div
+                    role="alert"
+                    className="p-4 rounded-2xl bg-red-50 border border-red-200 text-red-800 text-sm flex items-start gap-2.5"
+                  >
+                    <AlertCircle size={18} className="shrink-0 mt-0.5" />
+                    <span>{ewityPreviewError}</span>
+                  </div>
+                  <div className="flex flex-col gap-3">
+                    <button
+                      type="button"
+                      onClick={() => void fetchEwityDeletePreview()}
+                      className="w-full py-3.5 bg-zinc-900 text-white text-sm font-bold rounded-2xl hover:bg-zinc-800 transition-colors"
+                    >
+                      Retry Preview
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEwityDeleteModalOpen(false)}
+                      className="w-full py-3.5 bg-zinc-100 text-zinc-700 text-sm font-bold rounded-2xl hover:bg-zinc-200 transition-colors"
+                    >
+                      Close
+                    </button>
+                  </div>
+                </div>
+              ) : ewityPreviewCount === 0 ? (
+                <div className="space-y-6 mt-3">
+                  <p className="text-sm text-zinc-600 text-center leading-relaxed">
+                    There are currently <span className="font-semibold text-zinc-900">0</span>{' '}
+                    products marked <code className="text-xs bg-zinc-100 px-1.5 py-0.5 rounded">syncSource = ewity</code>{' '}
+                    in the NalaLuxe database. Nothing will be deleted.
+                  </p>
+                  <div className="flex flex-col gap-3">
+                    <button
+                      type="button"
+                      disabled
+                      className="w-full py-3.5 bg-red-600 text-white text-sm font-bold rounded-2xl opacity-40 cursor-not-allowed"
+                    >
+                      No Ewity Products to Delete
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEwityDeleteModalOpen(false)}
+                      className="w-full py-3.5 bg-zinc-100 text-zinc-700 text-sm font-bold rounded-2xl hover:bg-zinc-200 transition-colors"
+                    >
+                      Close
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-5 mt-3">
+                  <div className="rounded-2xl bg-red-50 border border-red-200 px-4 py-3 text-center">
+                    <p className="text-xs font-semibold uppercase tracking-wide text-red-700">
+                      Matching Products Found
+                    </p>
+                    <p className="text-3xl font-bold text-red-800 tabular-nums mt-1">
+                      {(ewityPreviewCount ?? 0).toLocaleString()}
+                    </p>
+                    <p className="text-xs text-red-700 mt-1">
+                      {ewityPreviewCount === 1 ? 'product' : 'products'} marked{' '}
+                      <code className="bg-red-100 px-1.5 py-0.5 rounded font-mono">
+                        syncSource = ewity
+                      </code>
+                    </p>
+                  </div>
+
+                  <div className="rounded-2xl bg-zinc-50 border border-zinc-200 p-4 space-y-2.5 text-sm text-zinc-700 leading-relaxed">
+                    <p className="font-semibold text-zinc-900">What will happen:</p>
+                    <ul className="list-disc pl-5 space-y-1.5 text-xs sm:text-sm">
+                      <li>
+                        Only products marked{' '}
+                        <code className="bg-zinc-200/70 px-1 rounded font-mono text-xs">
+                          syncSource = ewity
+                        </code>{' '}
+                        will be deleted from the NalaLuxe database.
+                      </li>
+                      <li>Manually created products and products without a sync source will remain untouched.</li>
+                      <li>Categories, orders, payments, customers, and all other records will remain untouched.</li>
+                      <li>Nothing will be deleted from Ewity POS itself.</li>
+                      <li>This operation is permanent and cannot be undone from the dashboard.</li>
+                      <li>Products may be imported again during a future Ewity catalogue synchronization.</li>
+                    </ul>
+                  </div>
+
+                  {ewityDeleteError && (
+                    <div
+                      role="alert"
+                      className="p-4 rounded-2xl bg-red-50 border border-red-200 text-red-800 text-sm flex items-start gap-2.5"
+                    >
+                      <AlertCircle size={18} className="shrink-0 mt-0.5" />
+                      <span>{ewityDeleteError}</span>
+                    </div>
+                  )}
+
+                  <div className="flex flex-col gap-3 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => void handleConfirmEwityBulkDelete()}
+                      disabled={isBulkDeletingEwity || !ewityPreviewCount || ewityPreviewCount <= 0}
+                      className="w-full py-3.5 px-4 bg-red-600 text-white text-sm font-bold rounded-2xl hover:bg-red-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
+                    >
+                      {isBulkDeletingEwity ? (
+                        <>
+                          <Loader2 size={18} className="animate-spin" />
+                          <span>Deleting Ewity Products...</span>
+                        </>
+                      ) : (
+                        <span>
+                          Permanently Delete {(ewityPreviewCount ?? 0).toLocaleString()} Ewity{' '}
+                          {ewityPreviewCount === 1 ? 'Product' : 'Products'}
+                        </span>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEwityDeleteModalOpen(false)}
+                      disabled={isBulkDeletingEwity}
+                      className="w-full py-3.5 bg-zinc-100 text-zinc-700 text-sm font-bold rounded-2xl hover:bg-zinc-200 transition-colors disabled:opacity-50"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </div>
+              )}
             </motion.div>
           </div>
         )}
